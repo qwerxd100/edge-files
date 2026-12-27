@@ -1,0 +1,1236 @@
+diff --git a/monolith/native/bar/src/clips.rs b/monolith/native/bar/src/clips.rs
+index feb57fe..02b88e7 100644
+--- a/monolith/native/bar/src/clips.rs
++++ b/monolith/native/bar/src/clips.rs
+@@ -798,7 +798,7 @@ pub fn share(c: &Clip, lasts: &str, done: &mut dyn FnMut(f32)) -> Result<String,
+ pub fn copy_text(t: &str) -> bool { copy("text/plain;charset=utf-8", t) }
+ /// the file itself on the clipboard: pasted into Discord, a file manager
+ pub fn copy_file(p: &Path) -> bool { copy("text/uri-list", &format!("{}\r\n", uri(p))) }
+-fn copy(kind: &str, t: &str) -> bool {
++pub(crate) fn copy(kind: &str, t: &str) -> bool {
+     use std::io::Write;
+     let Ok(mut c) = Command::new("wl-copy").args(["-t", kind]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+     let put = c.stdin.take().is_some_and(|mut i| i.write_all(t.as_bytes()).is_ok());
+diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
+index 0d9fe99..0b42042 100644
+--- a/monolith/native/bar/src/main.rs
++++ b/monolith/native/bar/src/main.rs
+@@ -172,6 +172,7 @@ mod thrown;
+ mod reader;
+ mod translate;
+ mod quick;
++mod quickfiles;
+ mod quicktools;
+ mod board;
+ mod boardwin;
+@@ -1077,7 +1078,7 @@ struct WsAnim { name: String, layer: LayerSurface, pool: Option<SlotPool>, size:
+ struct PinWin { img: tiny_skia::Pixmap,
+     /// the picture as it's shown (the buffers' order: blue first; `img` is as its file has it)
+     shown: tiny_skia::Pixmap,
+-    output: wl_output::WlOutput, x: i32, y: i32, w: u32, h: u32, see: f32, hover: bool, hit: Option<pin::Hit>,
++    output: wl_output::WlOutput, x: i32, y: i32, w: u32, h: u32, see: f32, zoom: pin::Zoom, hover: bool, hit: Option<pin::Hit>,
+     /// held: how far the pointer has gone since (its own movements), whether it has moved yet; the
+     /// last click (double-click)
+     grab: Option<(f64, f64, bool)>, last_at: Option<(f64, f64)>, last: Option<Instant>,
+@@ -2753,6 +2754,7 @@ fn main() {
+             for i in 0..app.widgets.len() { if matches!(app.widgets[i].spec.kind.as_str(), "convert" | "download") { app.draw_widget(i); } }
+             app.widedit_live();
+             if app.hub.as_ref().is_some_and(|h| h.tab >= 9) { app.draw_hub(); }
++            for qi in 0..app.quick.len() { if app.quick[qi].bar.as_ref().is_some_and(|b| b.expanded && app.quick_spec.tools.get(b.tool).is_some_and(|t| t == "files")) { app.draw_quick(qi); } }
+         }
+     }).expect("convert source");
+     // (the launcher's file search done on its thread: the list again, if that's still what's typed (#472))
+@@ -3438,6 +3440,7 @@ fn main() {
+             match to {
+                 DropTo::AppImages => { let files = appimages::dropped(&uris); app.add_appimages(files); app.drop_end(n, true); }
+                 DropTo::Convert(item) => { app.convert_dropped(&item, &uris); app.drop_end(n, true); }
++                DropTo::Files => { let ok = quickfiles::take(&uris); app.drop_end(n, ok); }
+                 to => {
+                     let done = done_tx.clone();
+                     std::thread::spawn(move || { let (ok, bad) = drop_files(to, &uris, copy); drop_problems(&bad); let _ = done.send((n, ok)); });
+@@ -11710,7 +11713,7 @@ impl App {
+         layer.commit();
+         let mut shown = img.clone();
+         for px in shown.data_mut().chunks_exact_mut(4) { px.swap(0, 2); }
+-        self.pins.push(PinWin { img, shown, output: output.clone(), x, y, w, h, see: 1.0, hover: false, hit: None, grab: None, last: None, last_at: None, layer, pool: None, configured: false, scale: b.scale, hits: Vec::new() });
++        self.pins.push(PinWin { img, shown, output: output.clone(), x, y, w, h, see: 1.0, zoom: pin::Zoom::NONE, hover: false, hit: None, grab: None, last: None, last_at: None, layer, pool: None, configured: false, scale: b.scale, hits: Vec::new() });
+     }
+ 
+     /// a picture file pinned, its own size, centred on the focused screen
+@@ -12065,7 +12068,7 @@ impl App {
+         if pw.pool.is_none() { pw.pool = SlotPool::new((w * h * 4) as usize * 2, &self.shm).ok(); }
+         let Some(pool) = &mut pw.pool else { return };
+         let Ok((buffer, canvas)) = pool.buffer_exact(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
+-        pw.hits = pin::paint(&mut self.painter, canvas, w as u32, h as u32, pw.scale as f32, &pw.shown, pw.see, pw.hover, pw.hit);
++        pw.hits = pin::paint(&mut self.painter, canvas, w as u32, h as u32, pw.scale as f32, &pw.shown, pw.see, pw.zoom, pw.hover, pw.hit);
+         let s = pw.layer.wl_surface();
+         s.set_buffer_scale(pw.scale);
+         s.damage_buffer(0, 0, w, h);
+@@ -12088,6 +12091,7 @@ impl App {
+             PointerEventKind::Press { button: 0x110, .. } => {
+                 match hit {
+                     Some(pin::Hit::Close) => { self.pins.remove(i); return; }
++                    Some(pin::Hit::See) => { pw.see = if pw.see > 0.3 { pw.see - 0.25 } else { 1.0 }; self.draw_pin(i); return; }
+                     Some(pin::Hit::Copy) => { if let Ok(png) = pw.img.encode_png() { std::thread::spawn(move || { if let Ok(mut c) = std::process::Command::new("wl-copy").args(["--type", "image/png"]).stdin(std::process::Stdio::piped()).spawn() { use std::io::Write; if let Some(si) = c.stdin.as_mut() { let _ = si.write_all(&png); } drop(c.stdin.take()); let _ = c.wait(); } }); } return; }
+                     Some(pin::Hit::Edit) => {
+                         let f = crate::secure::runtime_dir().join(format!("monolith-pin-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+@@ -12116,7 +12120,7 @@ impl App {
+             PointerEventKind::Axis { vertical, .. } => {
+                 let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
+                 if d == 0.0 { return; }
+-                pw.see = (pw.see + if d < 0.0 { 0.1 } else { -0.1 }).clamp(0.2, 1.0);
++                pw.zoom = pw.zoom.at(if d < 0.0 { 1.2 } else { 1.0 / 1.2 }, (x as f32, y as f32), (pw.w as f32, pw.h as f32));
+             }
+             _ => return,
+         }
+@@ -19128,6 +19132,8 @@ impl App {
+                     sk.save_view();
+                 }
+             }
++            Files(quickfiles::Hit::Pin) => { for f in quickfiles::held() { self.pin_file(&f.to_string_lossy()); } }
++            Files(h) => quickfiles::press(h),
+             Pad | Size => {}
+         }
+         self.draw_quick(qi);
+@@ -19204,6 +19210,7 @@ impl App {
+         let k_open = b.open.now();
+         if std::env::var_os("MONOLITH_BAR_DEBUG").is_some() { eprintln!("quick draw: out {k_out:.3} open {k_open:.3} in_frame {} size {:?}", self.in_frame, b.size); }
+         // gone into the edge: let go of
++        quickfiles::OUT.store(b.shown.goal() > 0.0, std::sync::atomic::Ordering::Relaxed);
+         if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; return; }
+         let vertical = b.edge == "left" || b.edge == "right";
+         let (sw, sh) = (b.size.0 as f32, b.size.1 as f32);
+@@ -19314,7 +19321,7 @@ impl App {
+                 let shift = |cb: (f32, f32, f32, f32), d: f32| if vertical { (cb.0, cb.1 + d, cb.2, cb.3) } else { (cb.0 + d, cb.1, cb.2, cb.3) };
+                 let d = quicktools::Data { timer: self.timer, notes: &self.quick_notes, stats: &self.stats };
+                 let mut draw_tool = |painter: &mut draw::Painter, pm: &mut tiny_skia::PixmapMut, t: &str, cb: (f32, f32, f32, f32), alpha: f32, hover: Option<&quicktools::Hit>| -> Vec<(f32, f32, f32, f32, quicktools::Hit)> {
+-                    if ["calc", "convert", "notes", "timer", "usage", "draw"].contains(&t) {
++                    if ["files", "calc", "convert", "notes", "timer", "usage", "draw"].contains(&t) {
+                         quicktools::paint(painter, pm, sc as f32, t, (cb.0 + 4.0, cb.1 + 4.0, cb.2 - 8.0, cb.3 - 8.0), &self.quick_tools, &d, hover, alpha)
+                     } else { quick::paint_placeholder(painter, pm, sc as f32, cb, t, alpha); Vec::new() }
+                 };
+@@ -22666,7 +22673,7 @@ use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_dat
+ 
+ /// where dropped files go (Convert: a Convert widget, by its id; it takes links too)
+ #[derive(Clone, Debug, PartialEq)]
+-pub enum DropTo { AppImages, Trash, Into(std::path::PathBuf), Convert(String) }
++pub enum DropTo { AppImages, /* Quick access: its Files tool */ Files, Trash, Into(std::path::PathBuf), Convert(String) }
+ 
+ /// the kind of what's held that a drop target takes: files as a list (text/uri-list); a Convert
+ /// widget takes text too (a link dragged from a browser or a chat)
+@@ -22689,7 +22696,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
+         DropTo::Trash if copy => (false, vec!["Only a move goes to the Trash".into()]),
+         DropTo::Trash => if deskicons::to_trash(&files) { (true, Vec::new()) } else { (false, vec!["The Trash didn't take them".into()]) },
+         DropTo::Into(dir) => { let bad = put_into(&files, &dir, copy); (bad.is_empty(), bad) }
+-        DropTo::AppImages | DropTo::Convert(_) => (true, Vec::new()),
++        DropTo::AppImages | DropTo::Files | DropTo::Convert(_) => (true, Vec::new()),
+     }
+ }
+ 
+@@ -22789,6 +22796,7 @@ impl App {
+     /// where files held over a surface would go
+     fn drop_target(&self, surface: &wl_surface::WlSurface) -> Option<DropTo> {
+         if self.appimg_win.as_ref().is_some_and(|w| w.p.layer.wl_surface() == surface && w.p.closing.is_none()) { return Some(DropTo::AppImages); }
++        if self.quick_spec.tools.iter().any(|t| t == "files") && self.quick.iter().any(|q| q.bar.as_ref().is_some_and(|b| b.layer.wl_surface() == surface)) { return Some(DropTo::Files); }
+         // (the Convert and Download menus)
+         if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
+         // (a Convert widget: each widget is its own surface)
+@@ -22796,6 +22804,31 @@ impl App {
+         self.icon_drop_into(surface).map(|(_, to)| to)
+     }
+ 
++    /// files dragged onto Quick access's edge bring it out, its Files tool open; onto the bar
++    /// itself, they keep it there (the pointer says nothing while something is dragged)
++    fn quick_drag(&mut self, surface: &wl_surface::WlSurface, x: f64, y: f64) {
++        let Some(tool) = self.quick_spec.tools.iter().position(|t| t == "files") else { return };
++        let strip = self.quick.iter().enumerate().find_map(|(i, q)| q.strips.iter().find(|(_, l)| l.wl_surface() == surface).map(|(k, _)| (i, k.split('|').next().unwrap_or("").to_string())));
++        let qi = if let Some((qi, edge)) = strip {
++            let along = if edge == "left" || edge == "right" { y + self.quick_rooms().0 as f64 } else { x };
++            self.quick[qi].resting = Some((edge.clone(), along));
++            self.quick_show(qi, &edge, along as f32, true, true);
++            qi
++        } else if let Some(qi) = self.quick.iter().position(|q| q.bar.as_ref().is_some_and(|b| b.layer.wl_surface() == surface)) {
++            if let Some(b) = &mut self.quick[qi].bar { b.on_it = true; }
++            qi
++        } else { return };
++        if let Some(b) = &mut self.quick[qi].bar { b.tool = tool; b.expanded = true; }
++        self.draw_quick(qi);
++    }
++    fn quick_drag_gone(&mut self) {
++        quickfiles::hover(false);
++        for qi in 0..self.quick.len() {
++            self.quick[qi].resting = None;
++            if let Some(b) = &mut self.quick[qi].bar { b.on_it = false; self.quick_hide_later(qi); }
++        }
++    }
++
+     /// files or links dropped on a Convert widget: made into the format it has picked
+     fn convert_dropped(&mut self, item: &str, text: &str) {
+         if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
+@@ -22808,10 +22841,16 @@ impl App {
+ }
+ 
+ impl DataDeviceHandler for App {
+-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, _: f64, _: f64, surface: &wl_surface::WlSurface) {
++    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, x: f64, y: f64, surface: &wl_surface::WlSurface) {
+         let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
+         let to = self.drop_target(surface).filter(|t| offer.with_mime_types(|m| drop_mime(t, m)).is_some());
++        if offer.with_mime_types(|m| drop_mime(&DropTo::Files, m)).is_some() { self.quick_drag(surface, x, y); }
+         match &to {
++            Some(DropTo::Files) => {
++                offer.accept_mime_type(offer.serial, Some("text/uri-list".into()));
++                offer.set_actions(DndAction::Copy, DndAction::Copy);
++                quickfiles::hover(true);
++            }
+             // (copied, never moved: the originals stay where they are)
+             Some(DropTo::Convert(item)) => {
+                 let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
+@@ -22843,6 +22882,7 @@ impl DataDeviceHandler for App {
+         if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
+         self.icon_drop_hover(None);
+         wconvert::hover(None);
++        self.quick_drag_gone();
+     }
+     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, x: f64, y: f64) {
+         // (a file or a link held over the bar's Convert or Download: its menu opens, to drop it there.
+@@ -22860,6 +22900,7 @@ impl DataDeviceHandler for App {
+         if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
+         self.icon_drop_hover(None);
+         wconvert::hover(None);
++        quickfiles::hover(false);
+         let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
+         let Some(to) = self.drop_target(&offer.surface) else { return };
+         let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
+@@ -22920,7 +22961,7 @@ impl DataOfferHandler for App {
+     fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, offer: &mut DragOffer, _: DndAction) {
+         match self.drop_target(&offer.surface) {
+             Some(DropTo::AppImages) => offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy),
+-            Some(DropTo::Convert(_)) => offer.set_actions(DndAction::Copy, DndAction::Copy),
++            Some(DropTo::Convert(_) | DropTo::Files) => offer.set_actions(DndAction::Copy, DndAction::Copy),
+             Some(DropTo::Trash) => offer.set_actions(DndAction::Move, DndAction::Move),
+             Some(_) => offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move),
+             None => {}
+diff --git a/monolith/native/bar/src/pin.rs b/monolith/native/bar/src/pin.rs
+index 4816094..d7e6a1e 100644
+--- a/monolith/native/bar/src/pin.rs
++++ b/monolith/native/bar/src/pin.rs
+@@ -1,7 +1,7 @@
+ //! A pinned screenshot (the shell's capture/Pin.qml): it stays over your windows on its screen, on
+ //! a small surface of its own, where it was taken (shrunk and centred when it's over 70 % of the
+-//! screen). Drag it to move it, scroll to make it see-through, double-click (or ×) to let it go;
+-//! hovering shows Copy, Edit and ×. A file pinned (`monolith pin-image`) shows at its own size,
++//! screen). Drag it to move it, scroll to zoom in where the pointer is, double-click (or ×) to let
++//! it go; hovering shows See-through, Copy, Edit and ×. A file pinned (`monolith pin-image`) shows at its own size,
+ //! centred.
+ 
+ use tiny_skia::{FilterQuality, Pixmap, PixmapMut, PixmapPaint, Transform};
+@@ -10,20 +10,33 @@ use crate::cc::glyph_f;
+ use crate::draw::Painter;
+ 
+ #[derive(Clone, Copy, PartialEq, Debug)]
+-pub enum Hit { Copy, Edit, Close, Body }
++pub enum Hit { See, Copy, Edit, Close, Body }
++
++/// how far it's zoomed in, and where the picture's corner is then (logical)
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub struct Zoom { pub z: f32, pub x: f32, pub y: f32 }
++impl Zoom {
++    pub const NONE: Zoom = Zoom { z: 1.0, x: 0.0, y: 0.0 };
++    /// `by` times nearer, what's under (`px`, `py`) staying there; never past the pin's edges
++    pub fn at(self, by: f32, (px, py): (f32, f32), (w, h): (f32, f32)) -> Zoom {
++        let z = (self.z * by).clamp(1.0, 16.0);
++        let to = |o: f32, p: f32, len: f32| (p - (p - o) / self.z * z).clamp(len * (1.0 - z), 0.0);
++        Zoom { z, x: to(self.x, px, w), y: to(self.y, py, h) }
++    }
++}
+ 
+ /// where a picture `pw` × `ph` (logical) taken at (x, y) goes on a screen `sw` × `sh`: as it was,
+ /// or shrunk to 70 % of the screen and centred
+ pub fn place(at: Option<(f32, f32)>, pw: f32, ph: f32, sw: f32, sh: f32) -> (i32, i32, u32, u32) {
+     let k = (sw * 0.7 / pw).min(sh * 0.7 / ph).min(1.0);
+-    // (wide enough for its three buttons (Copy, Edit, ×: 114 px) and tall enough for them: a
++    // (wide enough for its four buttons (See-through, Copy, Edit, ×: 148 px) and tall enough for them: a
+     // narrow one had Copy off its edge (#195); the picture sits in the middle of the extra)
+-    let (w, h) = ((pw * k).round().max(120.0), (ph * k).round().max(48.0));
++    let (w, h) = ((pw * k).round().max(154.0), (ph * k).round().max(48.0));
+     let (x, y) = match at { Some((x, y)) if k >= 1.0 => (x.round(), y.round()), _ => ((sw - w) / 2.0, (sh - h) / 2.0) };
+     (x.max(0.0) as i32, y.max(0.0) as i32, w as u32, h as u32)
+ }
+ 
+-pub fn paint(p: &mut Painter, canvas: &mut [u8], w: u32, h: u32, s: f32, img: &Pixmap, see: f32, hover: bool, hit: Option<Hit>) -> Vec<(f32, f32, f32, f32, Hit)> {
++pub fn paint(p: &mut Painter, canvas: &mut [u8], w: u32, h: u32, s: f32, img: &Pixmap, see: f32, zoom: Zoom, hover: bool, hit: Option<Hit>) -> Vec<(f32, f32, f32, f32, Hit)> {
+     canvas.fill(0);
+     let mut hits = Vec::new();
+     let Some(mut pm) = PixmapMut::from_bytes(canvas, w, h) else { return hits };
+@@ -45,13 +58,13 @@ pub fn paint(p: &mut Painter, canvas: &mut [u8], w: u32, h: u32, s: f32, img: &P
+         let path = rounded(rect, r - 2.0 * s).unwrap_or_else(|| tiny_skia::PathBuilder::from_rect(rect));
+         m.fill_path(&path, tiny_skia::FillRule::Winding, true, Transform::identity());
+     }
+-    pm.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { opacity: see, quality: FilterQuality::Bicubic, ..Default::default() }, Transform::from_row(k, 0.0, 0.0, k, dx, dy), mask.as_ref());
++    pm.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { opacity: see, quality: FilterQuality::Bicubic, ..Default::default() }, Transform::from_row(k * zoom.z, 0.0, 0.0, k * zoom.z, dx * zoom.z + zoom.x * s, dy * zoom.z + zoom.y * s), mask.as_ref());
+     hits.push((0.0, 0.0, wf / s, hf / s, Hit::Body));
+     if hover {
+         let high = c.m("surface_container_high", (26, 26, 26), 1.0);
+         let (frame, text) = (c.frame(), c.text);
+         let mut x = wf / s - 8.0 - 30.0;
+-        for (ic, h) in [("close", Hit::Close), ("edit", Hit::Edit), ("content_copy", Hit::Copy)] {
++        for (ic, h) in [("close", Hit::Close), ("edit", Hit::Edit), ("content_copy", Hit::Copy), ("opacity", Hit::See)] {
+             Painter::pill(&mut pm, x * s, 8.0 * s, 30.0 * s, 30.0 * s, 15.0 * s, if hit == Some(h) { high } else { alpha(frame, 0.85) });
+             glyph_f(p, &mut pm, ic, x + 15.0, 23.0, 17.0, text, s, false);
+             hits.insert(0, (x, 8.0, 30.0, 30.0, h));
+@@ -77,3 +90,19 @@ fn rounded(r: tiny_skia::Rect, rad: f32) -> Option<tiny_skia::Path> {
+     pb.close();
+     pb.finish()
+ }
++
++#[cfg(test)]
++mod zoom_tests {
++    use super::Zoom;
++    /// what's under the pointer stays under it; all the way out, it's as it was
++    #[test]
++    fn zooms_where_the_pointer_is() {
++        let (at, size) = ((150.0, 40.0), (200.0, 100.0));
++        let a = Zoom::NONE.at(2.0, at, size);
++        assert_eq!(((150.0 - a.x) / a.z, (40.0 - a.y) / a.z), at);
++        let b = a.at(1.5, (10.0, 90.0), size).at(0.01, (199.0, 0.0), size);
++        assert_eq!(b, Zoom::NONE);
++        let c = a.at(0.6, (0.0, 0.0), size);
++        assert!(c.x <= 0.0 && c.x >= 200.0 * (1.0 - c.z) && c.y <= 0.0 && c.y >= 100.0 * (1.0 - c.z));
++    }
++}
+diff --git a/monolith/native/bar/src/quick.rs b/monolith/native/bar/src/quick.rs
+index f35ee9f..8f63852 100644
+--- a/monolith/native/bar/src/quick.rs
++++ b/monolith/native/bar/src/quick.rs
+@@ -42,7 +42,7 @@ impl Spec {
+             Some(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).filter(|e| ["left", "right", "top", "bottom"].contains(&e.as_str())).collect(),
+             None => vec![q["edge"].as_str().unwrap_or("right").to_string()],
+         };
+-        let mut tools: Vec<String> = q["tools"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| ["calc", "convert", "notes", "timer", "draw", "usage"].iter().map(|s| s.to_string()).collect());
++        let mut tools: Vec<String> = q["tools"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| ["files", "calc", "convert", "notes", "timer", "draw", "usage"].iter().map(|s| s.to_string()).collect());
+         if tools.is_empty() { tools.push("notes".into()); }
+         Spec {
+             enabled: q["enabled"].as_bool() != Some(false),
+@@ -67,10 +67,10 @@ impl Spec {
+ }
+ 
+ pub fn icon_of(tool: &str) -> &'static str {
+-    match tool { "calc" => "calculate", "convert" => "swap_horiz", "notes" => "sticky_note_2", "timer" => "timer", "draw" => "draw", "usage" => "monitoring", _ => "help" }
++    match tool { "files" => "inventory_2", "calc" => "calculate", "convert" => "swap_horiz", "notes" => "sticky_note_2", "timer" => "timer", "draw" => "draw", "usage" => "monitoring", _ => "help" }
+ }
+ pub fn name_of(tool: &str) -> &'static str {
+-    match tool { "calc" => "Calculator", "convert" => "Converter", "notes" => "Notes", "timer" => "Timer", "draw" => "Drawing pad", "usage" => "Usage", _ => "Tool" }
++    match tool { "files" => "Files", "calc" => "Calculator", "convert" => "Converter", "notes" => "Notes", "timer" => "Timer", "draw" => "Drawing pad", "usage" => "Usage", _ => "Tool" }
+ }
+ 
+ /// the curves joining it to the edge (Theme.islandEar): none when square or cut
+diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
+new file mode 100644
+index 0000000..0d922a5
+--- /dev/null
++++ b/monolith/native/bar/src/quickfiles.rs
+@@ -0,0 +1,690 @@
++//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
++//! them; pick what to do and the result is saved beside the original. The work itself is a job of
++//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
++
++use std::collections::BTreeMap;
++use std::ffi::OsString;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use tiny_skia::PixmapMut;
++
++use crate::cc::glyph_f;
++use crate::draw::Painter;
++use crate::quicktools::{self as qt, Hit as H, Ink};
++use crate::wconvert::{self as wc, Job, Kind, State as Js};
++
++/// its jobs in the Convert queue
++pub const LIST: &str = "@quick.files";
++/// the bar is on the screen (a job done while it's away is told in a notification)
++pub static OUT: AtomicBool = AtomicBool::new(false);
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Op { Compress, Fit(u32), Cut(u32, u32), Cutout, Text, Zip, Mute, Pdf, Organize, Undo }
++
++impl Op {
++    pub fn doing(self) -> &'static str {
++        match self {
++            Op::Compress => "Compressing", Op::Fit(DISCORD) => "Preparing for Discord", Op::Fit(_) => "Preparing for email", Op::Cut(..) => "Trimming",
++            Op::Cutout => "Removing background", Op::Text => "Reading text", Op::Zip => "Packing files", Op::Mute => "Removing sound", Op::Pdf => "Making a PDF",
++            Op::Organize => "Organizing", Op::Undo => "Putting files back",
++        }
++    }
++    /// one job for everything held, not one a file
++    fn together(self) -> bool { matches!(self, Op::Zip | Op::Pdf | Op::Organize | Op::Undo) }
++}
++/// what fits (MB): Discord's limit, and what mail servers take once it's encoded
++const DISCORD: u32 = 20;
++const EMAIL: u32 = 18;
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Page { Main, Fit, Convert, Cut, Organize }
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), Clear }
++
++struct State { files: Vec<PathBuf>, page: Page, over: bool, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
++static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
++
++/// the local files and folders in a drop or on the clipboard
++fn parse(text: &str) -> Vec<PathBuf> {
++    let mut out: Vec<PathBuf> = Vec::new();
++    for l in text.lines().map(str::trim) {
++        let p = match l.strip_prefix("file://") { Some(p) => PathBuf::from(crate::pct_decode(p.strip_prefix("localhost").unwrap_or(p))), None => PathBuf::from(l) };
++        if p.is_absolute() && p.exists() && !out.contains(&p) { out.push(p); }
++    }
++    out
++}
++
++/// files dropped on it: held until something is picked for them. Whether there were any
++pub fn take(text: &str) -> bool {
++    let files = parse(text);
++    if files.is_empty() { return false; }
++    let mut st = wc::lock(&ST);
++    st.turn += 1;
++    let turn = st.turn;
++    (st.page, st.len, st.from, st.to, st.plan, st.undo) = (Page::Main, 0, 0, 0, Vec::new(), false);
++    st.files = files.clone();
++    drop(st);
++    wc::changed();
++    // (a clip's length, a folder's files: looked up on a thread)
++    if let [f] = &files[..] {
++        let f = f.clone();
++        std::thread::spawn(move || {
++            let (mut len, mut plan, mut undo) = (0, Vec::new(), false);
++            if f.is_dir() {
++                let mut n: BTreeMap<&'static str, usize> = BTreeMap::new();
++                for (_, to) in plan_of(&f) { *n.entry(to).or_default() += 1; }
++                plan = n.into_iter().collect();
++                undo = journal().contains_key(&*f.to_string_lossy());
++            } else if matches!(kind(&f), What::Is(Kind::Video | Kind::Sound)) { len = wc::length_of(0, &f).unwrap_or(0.0).ceil() as u32; }
++            let mut st = wc::lock(&ST);
++            if st.turn == turn { (st.len, st.to, st.plan, st.undo) = (len, len, plan, undo); drop(st); wc::changed(); }
++        });
++    }
++    true
++}
++
++/// files held over it, not dropped yet
++pub fn hover(on: bool) {
++    let mut st = wc::lock(&ST);
++    if st.over != on { st.over = on; drop(st); wc::changed(); }
++}
++
++pub fn held() -> Vec<PathBuf> { wc::lock(&ST).files.clone() }
++
++pub fn press(h: Hit) {
++    let mut st = wc::lock(&ST);
++    match h {
++        Hit::Go(p) => st.page = p,
++        Hit::Pin => {}
++        Hit::LetGo => { st.files.clear(); st.page = Page::Main; st.turn += 1; }
++        Hit::From(d) => st.from = st.from.saturating_add_signed(d).min(st.to.saturating_sub(1)),
++        Hit::To(d) => st.to = st.to.saturating_add_signed(d).clamp(st.from + 1, st.len.max(st.from + 1)),
++        Hit::Do(op) => {
++            let files = st.files.clone();
++            if op.together() { wc::add_op(LIST, files, op); } else { for f in files { wc::add_op(LIST, vec![f], op); } }
++            st.page = Page::Main;
++            if matches!(op, Op::Organize | Op::Undo) { st.files.clear(); }
++        }
++        Hit::Format(id) => {
++            let l = st.files.iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
++            st.page = Page::Main;
++            wc::add(LIST, wc::fmt(id), &l);
++        }
++        Hit::Crop => if let Some(f) = st.files.first() { crate::reap::bg(Command::new("monolith").arg("edit-image").arg(f).spawn()); }
++        Hit::Paste => { std::thread::spawn(|| { take(&wc::clipboard()); }); }
++        Hit::Stop(id) => { drop(st); wc::stop(id); return; }
++        Hit::Open(id) => if let Some(Job { state: Js::Done(p), .. }) = wc::list(LIST).into_iter().find(|j| j.id == id) {
++            wc::open(if p.is_dir() { &p } else { p.parent().unwrap_or(&p) });
++        }
++        Hit::Clear => { drop(st); wc::clear(LIST); return; }
++    }
++}
++
++// ── what can be done ──
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum What { Dir, Pdf, Is(Kind) }
++fn ext(f: &Path) -> String { f.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default() }
++fn kind(f: &Path) -> What { if f.is_dir() { What::Dir } else if ext(f) == "pdf" { What::Pdf } else { What::Is(wc::kind_of(&ext(f))) } }
++
++fn actions(st: &State) -> Vec<(&'static str, &'static str, Hit)> {
++    let one = st.files.len() == 1;
++    let all = |k: What| st.files.iter().all(|f| kind(f) == k);
++    let gif = st.files.iter().any(|f| ext(f) == "gif");
++    let mut a = Vec::new();
++    let mut add = |icon, name, h| a.push((icon, name, h));
++    let compress = ("close_fullscreen", "Compress", Hit::Do(Op::Compress));
++    if all(What::Is(Kind::Picture)) {
++        add(compress.0, compress.1, compress.2);
++        if !gif { add("fit_screen", "Make it fit", Hit::Go(Page::Fit)); }
++        add("swap_horiz", "Convert", Hit::Go(Page::Convert));
++        if !gif { add("ink_eraser", "Remove background", Hit::Do(Op::Cutout)); add("text_fields", "Get the text", Hit::Do(Op::Text)); }
++        add("keep", "Pin on screen", Hit::Pin);
++        if one { add("crop", "Crop, draw", Hit::Crop); }
++        add("picture_as_pdf", "To PDF", Hit::Do(Op::Pdf));
++    } else if all(What::Is(Kind::Video)) || all(What::Is(Kind::Sound)) {
++        add(compress.0, compress.1, compress.2);
++        add("fit_screen", "Make it fit", Hit::Go(Page::Fit));
++        add("swap_horiz", "Convert", Hit::Go(Page::Convert));
++        if one && st.len > 1 { add("cut", "Trim", Hit::Go(Page::Cut)); }
++        if all(What::Is(Kind::Video)) { add("music_note", "Get the sound", Hit::Format("mp3")); add("volume_off", "Remove sound", Hit::Do(Op::Mute)); }
++    } else if all(What::Pdf) {
++        add(compress.0, compress.1, compress.2);
++        add("text_fields", "Get the text", Hit::Do(Op::Text));
++        if !one { add("picture_as_pdf", "Join into one", Hit::Do(Op::Pdf)); }
++    } else if one && all(What::Dir) {
++        if !st.plan.is_empty() { add("folder_open", "Organize", Hit::Go(Page::Organize)); }
++        if st.undo { add("undo", "Undo organizing", Hit::Do(Op::Undo)); }
++    }
++    add("folder_zip", "Pack into ZIP", Hit::Do(Op::Zip));
++    a
++}
++
++// ── the work (on the queue's thread) ──
++
++fn size(f: &Path) -> u64 { std::fs::metadata(f).map(|m| m.len()).unwrap_or(0) }
++fn args(v: &[&str]) -> Vec<OsString> { v.iter().map(OsString::from).collect() }
++
++pub fn work(job: &Job, files: &[PathBuf], op: Op) -> Result<PathBuf, String> {
++    let id = job.id;
++    let f = files.first().filter(|_| files.iter().all(|f| f.exists())).ok_or("It's gone")?;
++    wc::progress(id, None, op.doing());
++    let what = kind(f);
++    let e = ext(f);
++    match (op, what) {
++        (Op::Compress, What::Pdf) => make(id, f, " (small)", "pdf", |t| {
++            // (Ghostscript numbers pages into a name with a % in it)
++            let mut to = OsString::from("-sOutputFile="); to.push(t.to_string_lossy().replace('%', "%%"));
++            wc::run(id, Command::new("gs").args(["-q", "-dSAFER", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/ebook"]).arg(to).arg("-f").arg(f), |_| {})?;
++            smaller(f, t)
++        }),
++        (Op::Compress, What::Is(Kind::Picture)) => {
++            let to = match e.as_str() { "jpg" | "jpeg" => "jpg", "gif" => "gif", _ => "webp" };
++            make(id, f, " (small)", to, |t| {
++                if to == "gif" { wc::run(id, Command::new("magick").arg(f).args(["-coalesce", "-fuzz", "5%", "-layers", "optimize"]).arg(t), |_| {})?; } else { picture(id, f, t, 76, 100)?; }
++                smaller(f, t)
++            })
++        }
++        (Op::Compress, What::Is(Kind::Sound)) => make(id, f, " (small)", "mp3", |t| { ff(id, f, t, op, &[], &args(&["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "128k"]), None, (0.0, 1.0))?; smaller(f, t) }),
++        (Op::Compress, _) => make(id, f, " (small)", "mp4", |t| {
++            let mut a = args(&["-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-crf", "28", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-vf"]);
++            a.push(scale(1080).into());
++            ff(id, f, t, op, &[], &a, None, (0.0, 1.0))?;
++            smaller(f, t)
++        }),
++        (Op::Fit(mb), k) => {
++            let most = mb as u64 * 1_000_000;
++            if size(f) <= most { return Err(format!("It fits already ({})", bytes(size(f)))); }
++            let tag = if mb == DISCORD { " (Discord)" } else { " (email)" };
++            match k {
++                What::Is(Kind::Picture) => make(id, f, tag, if matches!(e.as_str(), "jpg" | "jpeg") { "jpg" } else { "webp" }, |t| {
++                    for (q, part) in [(88, 100), (78, 100), (72, 75), (68, 50), (62, 35), (50, 25)] { picture(id, f, t, q, part)?; if size(t) <= most { return Ok(()); } }
++                    Err(format!("Can't get it under {mb} MB"))
++                }),
++                What::Is(Kind::Sound) => { let len = wc::length_of(id, f).ok_or("Can't tell how long it is")?; make(id, f, tag, "mp3", |t| {
++                    let k = (most as f64 * 0.96 * 8.0 / 1000.0 / len).min(192.0) as u32;
++                    if k < 32 { return Err(format!("Too long to fit in {mb} MB")); }
++                    ff(id, f, t, op, &[], &args(&["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", &format!("{k}k")]), Some(len), (0.0, 1.0))?;
++                    if size(t) <= most { Ok(()) } else { Err(format!("Can't get it under {mb} MB")) }
++                }) }
++                _ => { let len = wc::length_of(id, f).ok_or("Can't tell how long it is")?; make(id, f, tag, "mp4", |t| fit_video(id, f, t, op, most, len)) }
++            }
++        }
++        (Op::Cut(a, b), k) => {
++            let pre = args(&["-ss", &a.to_string(), "-to", &b.to_string()]);
++            let len = Some((b - a) as f64);
++            if k == What::Is(Kind::Sound) { make(id, f, " (cut)", &e, |t| ff(id, f, t, op, &pre, &args(&["-map", "0:a:0", "-c", "copy"]), len, (0.0, 1.0))) }
++            else { make(id, f, " (cut)", "mp4", |t| ff(id, f, t, op, &pre, &args(&["-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-crf", "20", "-preset", "medium", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]), len, (0.0, 1.0))) }
++        }
++        (Op::Mute, _) => make(id, f, " (no sound)", &e, |t| ff(id, f, t, op, &[], &args(&["-map", "0:v:0", "-c", "copy", "-an"]), None, (0.0, 1.0))),
++        (Op::Cutout, _) => make(id, f, " (no background)", "png", |t| {
++            // shortcut: one plain colour touching the edges only; a segmentation model for photos
++            let px = crate::wall::whole(f).ok_or("The picture can't be read")?;
++            let (w, h, d) = (px.width() as usize, px.height() as usize, px.data());
++            let at = |x: usize, y: usize| { let k = (y * w + x) * 4; [d[k], d[k + 1], d[k + 2], d[k + 3]] };
++            let c = [at(0, 0), at(w - 1, 0), at(0, h - 1), at(w - 1, h - 1)];
++            if c.iter().any(|c| c[3] < 250) { return Err("It has no background already".into()); }
++            if c.iter().any(|x| (0..3).any(|k| x[k].abs_diff(c[0][k]) > 24)) { return Err("Works on a plain, one-colour background only".into()); }
++            // (blue first, as `whole` reads it)
++            let col = format!("rgb({},{},{})", c[0][2], c[0][1], c[0][0]);
++            wc::run(id, Command::new("magick").arg(first(f)).args(["-auto-orient", "-bordercolor", &col, "-border", "1", "-alpha", "set", "-fuzz", "9%", "-fill", "none", "-draw", "alpha 0,0 floodfill", "-shave", "1x1"]).arg(t), |_| {})
++        }),
++        (Op::Text, k) => make(id, f, " (text)", "txt", |t| {
++            let text = if k == What::Pdf {
++                wc::run(id, Command::new("pdftotext").arg("-layout").arg(f).arg(t), |_| {})?;
++                std::fs::read_to_string(t).map_err(|e| e.to_string())?
++            } else {
++                let px = crate::wall::whole(f).ok_or("The picture can't be read")?;
++                let say = |got: u32, all: u32| wc::progress(id, Some(got as f32 / all.max(1) as f32), "Getting the text reader");
++                let l = crate::reader::read(&px, &say)?;
++                l.iter().map(|x| x.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
++            };
++            if text.trim().is_empty() { return Err(if k == What::Pdf { "No text in it (scanned pages?)" } else { "No text found" }.into()); }
++            std::fs::write(t, &text).map_err(|e| e.to_string())?;
++            crate::clips::copy("text/plain;charset=utf-8", &text);
++            Ok(())
++        }),
++        (Op::Zip, _) => make_as(id, f, if files.len() == 1 { &job.name } else { "Archive" }, "zip", |t| wc::run(id, Command::new("7z").args(["a", "-tzip", "-spd", "-bso0", "-bsp0", "-y"]).arg(t).arg("--").args(files), |_| {})),
++        (Op::Pdf, What::Pdf) => make_as(id, f, "Joined", "pdf", |t| wc::run(id, Command::new("pdfunite").args(files).arg(t), |_| {})),
++        (Op::Pdf, _) => make(id, f, "", "pdf", |t| wc::run(id, Command::new("magick").args(files.iter().map(|f| first(f))).args(["-auto-orient", "-background", "white", "-alpha", "remove"]).arg(t), |_| {})),
++        (Op::Organize, _) => organize(f, &journal_file()).map(|()| f.clone()),
++        (Op::Undo, _) => undo(f, &journal_file()).map(|()| f.clone()),
++    }
++}
++
++/// the first picture of a file (one that moves has several)
++fn first(f: &Path) -> OsString { let mut s = f.as_os_str().to_os_string(); s.push("[0]"); s }
++fn smaller(from: &Path, to: &Path) -> Result<(), String> { if size(to) < size(from) { Ok(()) } else { Err("It's as small as it gets already".into()) } }
++
++/// a result made by `f` under a hidden name, then given its own beside `src`
++fn make(id: u64, src: &Path, tag: &str, ext: &str, f: impl FnOnce(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
++    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
++    make_as(id, src, &format!("{stem}{tag}"), ext, f)
++}
++fn make_as(id: u64, src: &Path, name: &str, ext: &str, f: impl FnOnce(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
++    let dir = wc::beside(src);
++    let tmp = wc::part_in(&dir, id, ext);
++    let done = f(&tmp).and_then(|()| if size(&tmp) > 0 { Ok(()) } else { Err("Nothing came out".into()) });
++    if let Err(e) = done { let _ = std::fs::remove_file(&tmp); return Err(e); }
++    wc::save(id, &tmp, &dir, name, ext)
++}
++
++fn picture(id: u64, src: &Path, to: &Path, quality: u32, percent: u32) -> Result<(), String> {
++    wc::run(id, Command::new("magick").arg(first(src)).args(["-auto-orient", "-resize", &format!("{percent}%"), "-quality", &quality.to_string()]).arg(to), |_| {})
++}
++
++/// at most `side` px on its shorter side, both even (H.264 takes nothing else)
++fn scale(side: u32) -> String { format!("scale='if(gt(iw,ih),-2,trunc(min({side},iw)/2)*2)':'if(gt(iw,ih),trunc(min({side},ih)/2)*2,-2)'") }
++
++/// ffmpeg, its progress shown as the part of the whole from `span.0` to `span.1`
++#[allow(clippy::too_many_arguments)]
++fn ff(id: u64, src: &Path, to: &Path, op: Op, pre: &[OsString], a: &[OsString], len: Option<f64>, span: (f32, f32)) -> Result<(), String> {
++    let len = len.or_else(|| wc::length_of(id, src));
++    wc::progress(id, len.map(|_| span.0), op.doing());
++    wc::run(id, Command::new("ffmpeg").args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]).args(pre).arg("-i").arg(src).args(a).args(["-progress", "pipe:1", "-nostats"]).arg(to), |l| {
++        let us = l.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok());
++        if let (Some(us), Some(len)) = (us, len) { wc::progress(id, Some(span.0 + (span.1 - span.0) * ((us / 1e6 / len) as f32).clamp(0.0, 1.0)), op.doing()); }
++    })
++}
++
++/// kbit/s of picture and sound, and the shorter side, that keep `len` seconds under `most` bytes
++fn rates(most: u64, len: f64, share: f64) -> Option<(u32, u32, u32)> {
++    let all = most as f64 * 8.0 / 1000.0 / len * share;
++    let sound = if all > 800.0 { 128.0 } else if all > 300.0 { 64.0 } else { 32.0 };
++    let v = all - sound;
++    if v < 60.0 { return None; }
++    Some((v.min(12_000.0) as u32, sound as u32, if v > 2500.0 { 1080 } else if v > 1000.0 { 720 } else if v > 400.0 { 480 } else { 360 }))
++}
++
++fn fit_video(id: u64, src: &Path, to: &Path, op: Op, most: u64, len: f64) -> Result<(), String> {
++    let log = std::env::temp_dir().join(format!("monolith-fit-{}-{id}", std::process::id()));
++    let gone = || for e in ["-0.log", "-0.log.mbtree"] { let mut p = log.as_os_str().to_os_string(); p.push(e); let _ = std::fs::remove_file(p); };
++    let mut out = Err("Can't get it small enough".to_string());
++    // (x264 lands a little over now and then: once more, lower)
++    for share in [0.95, 0.82] {
++        let Some((v, a, side)) = rates(most, len, share) else { gone(); return Err("Too long to fit".into()) };
++        let pass = |n: &str, rest: &[&str]| {
++            let mut x = args(&["-map", "0:v:0", "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v", &format!("{v}k"), "-vf", &scale(side), "-pass", n, "-passlogfile"]);
++            x.push(log.as_os_str().to_os_string());
++            x.extend(args(rest));
++            x
++        };
++        let done = ff(id, src, Path::new("/dev/null"), op, &[], &pass("1", &["-an", "-f", "null"]), Some(len), (0.0, 0.4))
++            .and_then(|()| ff(id, src, to, op, &[], &pass("2", &["-map", "0:a?", "-c:a", "aac", "-b:a", &format!("{a}k"), "-movflags", "+faststart"]), Some(len), (0.4, 1.0)));
++        if done.is_err() { out = done; break; }
++        if size(to) <= most { out = Ok(()); break; }
++    }
++    gone();
++    out
++}
++
++// ── a folder's files into folders by kind ──
++
++fn group(f: &Path) -> &'static str {
++    let e = ext(f);
++    match wc::kind_of(&e) {
++        _ if e == "pdf" => "Documents",
++        Kind::Picture => "Pictures", Kind::Sound => "Audio", Kind::Video => "Videos",
++        Kind::Unknown => match e.as_str() {
++            "doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "xls" | "xlsx" | "ods" | "csv" | "ppt" | "pptx" | "odp" | "epub" | "fb2" | "djvu" => "Documents",
++            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "zst" | "bz2" | "tgz" => "Archives",
++            "appimage" | "deb" | "rpm" | "flatpakref" | "exe" | "msi" | "apk" | "jar" | "iso" => "Programs",
++            _ => "Other",
++        },
++    }
++}
++
++/// the files right in a folder and where each would go; hidden ones, folders, links and downloads
++/// still coming stay. Nothing for the home folder or a code project
++fn plan_of(dir: &Path) -> Vec<(PathBuf, &'static str)> {
++    let home = std::env::var_os("HOME").map(PathBuf::from);
++    if dir.parent().is_none() || home.as_deref() == Some(dir) || [".git", "Cargo.toml", "package.json"].iter().any(|x| dir.join(x).exists()) { return Vec::new(); }
++    let mut l: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
++        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && !e.file_name().to_string_lossy().starts_with('.'))
++        .map(|e| e.path()).filter(|p| !matches!(ext(p).as_str(), "part" | "crdownload" | "download" | "desktop"))
++        .map(|p| { let g = group(&p); (p, g) }).collect();
++    l.sort();
++    l
++}
++
++/// each organized folder's moves (from, to), for Undo
++type Journal = BTreeMap<String, Vec<(PathBuf, PathBuf)>>;
++fn journal_file() -> PathBuf {
++    let s = std::env::var_os("XDG_STATE_HOME").filter(|x| !x.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
++    s.join("monolith/quick-organized.json")
++}
++fn read_journal(at: &Path) -> Journal { std::fs::read(at).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
++fn journal() -> Journal { read_journal(&journal_file()) }
++fn keep_journal(at: &Path, j: &Journal) -> Result<(), String> {
++    let _ = at.parent().map(std::fs::create_dir_all);
++    let tmp = at.with_extension("tmp");
++    serde_json::to_vec(j).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&tmp, b).and_then(|()| std::fs::rename(&tmp, at)).map_err(|e| e.to_string()))
++}
++
++fn organize(dir: &Path, at: &Path) -> Result<(), String> {
++    let moves: Vec<(PathBuf, PathBuf)> = plan_of(dir).into_iter().filter_map(|(f, g)| { let to = dir.join(g).join(f.file_name()?); (!to.exists() && !to.is_symlink()).then_some((f, to)) }).collect();
++    if moves.is_empty() { return Err("Nothing to move".into()); }
++    // (written down before anything moves: cut short, it can still all be put back)
++    let mut j = read_journal(at);
++    j.entry(dir.to_string_lossy().into_owned()).or_default().extend(moves.iter().cloned());
++    keep_journal(at, &j)?;
++    let mut bad = 0;
++    for (f, to) in &moves {
++        if let Some(d) = to.parent() { let _ = std::fs::create_dir(d); }
++        if std::fs::rename(f, to).is_err() { bad += 1; }
++    }
++    if bad > 0 { Err(format!("{bad} of {} files couldn't be moved", moves.len())) } else { Ok(()) }
++}
++
++fn undo(dir: &Path, at: &Path) -> Result<(), String> {
++    let mut j = read_journal(at);
++    let key = dir.to_string_lossy().into_owned();
++    let mut left = Vec::new();
++    for (f, to) in j.remove(&key).unwrap_or_default().into_iter().rev() {
++        // (moved or deleted by hand since: left alone. A new file with its old name: stays where it is)
++        if !to.exists() { continue; }
++        if f.exists() || std::fs::rename(&to, &f).is_err() { left.push((f, to)); continue; }
++        // (only an empty one goes)
++        if let Some(d) = to.parent() { let _ = std::fs::remove_dir(d); }
++    }
++    let n = left.len();
++    if n > 0 { j.insert(key, left); }
++    keep_journal(at, &j)?;
++    if n > 0 { Err(format!("{n} files couldn't be put back: their names are taken")) } else { Ok(()) }
++}
++
++// ── what it says ──
++
++fn bytes(b: u64) -> String { let m = b as f64 / 1e6; if m >= 1000.0 { format!("{:.2} GB", m / 1000.0) } else if m >= 1.0 { format!("{m:.1} MB") } else { format!("{:.0} KB", (b as f64 / 1000.0).ceil()) } }
++fn clock(s: u32) -> String { qt::fmt_long(s as u64) }
++
++/// a job's two lines
++fn said(j: &Job) -> (String, String) {
++    let (files, op): (&[PathBuf], Option<Op>) = match &j.src { wc::Src::Files(f, op) => (f, Some(*op)), wc::Src::File(f) => (std::slice::from_ref(f), None), wc::Src::Link(_) => (&[], None) };
++    match &j.state {
++        Js::Waiting => ("Waiting".into(), j.name.clone()),
++        Js::Working(at, what) => (what.to_string(), at.map_or_else(|| j.name.clone(), |a| format!("{:.0}%", a * 100.0))),
++        Js::Done(_) if op == Some(Op::Organize) => ("Folder organized".into(), "Drop it again to undo".into()),
++        Js::Done(_) if op == Some(Op::Undo) => ("Files are back".into(), j.name.clone()),
++        Js::Done(p) if op == Some(Op::Text) => ("Text copied and saved".into(), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
++        Js::Done(p) => {
++            let same = files.first().and_then(|f| f.parent()) == p.parent();
++            let (a, b) = (files.iter().filter(|f| f.is_file()).map(|f| size(f)).sum::<u64>(), size(p));
++            (if same { "Saved to the same folder" } else { "Saved to Downloads" }.into(), if a > 0 { format!("{} to {}", bytes(a), bytes(b)) } else { bytes(b) })
++        }
++        Js::Failed(e) => (e.clone(), j.name.clone()),
++        Js::Stopped => ("Stopped".into(), j.name.clone()),
++    }
++}
++
++/// a job over with the bar away: said in a notification
++pub fn tell(j: &Job) {
++    if j.widget != LIST || OUT.load(Ordering::Relaxed) || j.state == Js::Stopped { return; }
++    let (a, b) = said(j);
++    crate::reap::bg(Command::new("notify-send").args(["-a", "Monolith", "--", &a, &b]).spawn());
++}
++
++// ── its picture ──
++
++type Hits = Vec<(f32, f32, f32, f32, H)>;
++
++pub fn paint(p: &mut Painter, pm: &mut PixmapMut, s: f32, (x, y, w, h): (f32, f32, f32, f32), hover: Option<&H>, hits: &mut Hits) {
++    let ik = qt::ink(p);
++    let st = wc::lock(&ST);
++    qt::title(p, pm, x, y + 4.0, "Files", &ik, s);
++    let mut cy = y + 40.0;
++    if st.files.is_empty() || st.over {
++        let ph = 190.0;
++        qt::rbox(pm, x, cy, w, ph, 8.0, if st.over { ik.acc_box } else { ik.high }, s);
++        let fg = if st.over { ik.on_acc_box } else { ik.text };
++        glyph_f(p, pm, "upload_file", x + w / 2.0, cy + 56.0, 40.0, if st.over { fg } else { ik.accent }, s, false);
++        mid(p, pm, if st.over { "Let go" } else { "Drop files or a folder here" }, x + w / 2.0, cy + 100.0, 14.0, fg, s);
++        if !st.over { put(p, pm, (x + w / 2.0 - 100.0, cy + 130.0, 200.0, 36.0), "content_paste", "Paste copied files", false, Hit::Paste, hover, &ik, s, hits); }
++        cy += ph + 14.0;
++    } else {
++        // what's held
++        let f = &st.files[0];
++        let name = if st.files.len() == 1 { f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { format!("{} files", st.files.len()) };
++        let sub = if st.files.len() == 1 && f.is_dir() { "Folder".to_string() } else { bytes(st.files.iter().filter(|f| f.is_file()).map(|f| size(f)).sum()) };
++        let icon = match kind(f) { _ if st.files.len() > 1 => "inventory_2", What::Dir => "folder_open", What::Pdf => "picture_as_pdf", What::Is(Kind::Picture) => "image", What::Is(Kind::Video) => "movie", What::Is(Kind::Sound) => "music_note", _ => "description" };
++        qt::rbox(pm, x, cy, w, 56.0, 4.0, ik.high, s);
++        glyph_f(p, pm, icon, x + 28.0, cy + 28.0, 26.0, ik.accent, s, true);
++        let t = qt::cut(p, &name, 14.0, 5, w - 110.0, s);
++        p.text_k(pm, &t, (x + 54.0) * s, (cy + 19.0) * s, 14.0 * s, ik.text, 5);
++        p.text_k(pm, &sub, (x + 54.0) * s, (cy + 38.0) * s, 12.0 * s, ik.sub, 0);
++        round(p, pm, x + w - 44.0, cy + 12.0, "close", Hit::LetGo, hover, &ik, s, hits);
++        cy += 68.0;
++        cy = match st.page {
++            Page::Main => tiles(p, pm, (x, cy, w), &actions(&st), hover, &ik, s, hits),
++            page => {
++                let name = match page { Page::Fit => "Make it fit", Page::Convert => "Convert to", Page::Cut => "Trim", _ => "Organize" };
++                round(p, pm, x, cy, "arrow_back", Hit::Go(Page::Main), hover, &ik, s, hits);
++                p.text_k(pm, name, (x + 42.0) * s, (cy + 16.0) * s, 14.0 * s, ik.text, 5);
++                sub_page(p, pm, (x, cy + 42.0, w), &st, hover, &ik, s, hits)
++            }
++        } + 10.0;
++    }
++    drop(st);
++
++    // the jobs, newest first, as many as there's room for
++    let jobs = wc::list(LIST);
++    if jobs.is_empty() || cy + 80.0 > y + h { return; }
++    p.text_k(pm, "Results", x * s, (cy + 14.0) * s, 12.5 * s, ik.sub, 5);
++    if wc::any_finished(&jobs) { round(p, pm, x + w - 32.0, cy - 2.0, "delete_sweep", Hit::Clear, hover, &ik, s, hits); }
++    cy += 34.0;
++    for j in &jobs {
++        if cy + 50.0 > y + h { break; }
++        let done = matches!(j.state, Js::Done(_));
++        let hit = H::Files(Hit::Open(j.id));
++        qt::rbox(pm, x, cy, w, 48.0, 4.0, if done && hover == Some(&hit) { ik.control } else { ik.container }, s);
++        let (mx, my) = (x + 25.0, cy + 24.0);
++        match &j.state {
++            Js::Working(at, _) => qt::ring(pm, mx, my, 10.0, 3.0, at.unwrap_or(0.25), ik.accent, ik.control, s),
++            Js::Waiting => glyph_f(p, pm, "schedule", mx, my, 22.0, ik.sub, s, false),
++            Js::Done(_) => glyph_f(p, pm, "check_circle", mx, my, 22.0, ik.accent, s, false),
++            _ => glyph_f(p, pm, "error", mx, my, 22.0, ik.sub, s, false),
++        }
++        let (a, b) = said(j);
++        let (a, b) = (qt::cut(p, &a, 13.0, 5, w - 100.0, s), qt::cut(p, &b, 12.0, 0, w - 100.0, s));
++        p.text_k(pm, &a, (x + 48.0) * s, (cy + 16.0) * s, 13.0 * s, ik.text, 5);
++        p.text_k(pm, &b, (x + 48.0) * s, (cy + 34.0) * s, 12.0 * s, ik.sub, 0);
++        if done { hits.push((x, cy, w, 48.0, hit)); glyph_f(p, pm, "folder_open", x + w - 24.0, my, 19.0, ik.sub, s, false); }
++        if matches!(j.state, Js::Waiting | Js::Working(..)) { round(p, pm, x + w - 40.0, cy + 8.0, "close", Hit::Stop(j.id), hover, &ik, s, hits); }
++        cy += 54.0;
++    }
++}
++
++fn mid(p: &mut Painter, pm: &mut PixmapMut, t: &str, cx: f32, cy: f32, px: f32, col: tiny_skia::Color, s: f32) { let tw = qt::text_w(p, t, px, 5, s); p.text_k(pm, t, (cx - tw / 2.0) * s, cy * s, px * s, col, 5); }
++
++#[allow(clippy::too_many_arguments)]
++fn put(p: &mut Painter, pm: &mut PixmapMut, b: (f32, f32, f32, f32), icon: &str, label: &str, main: bool, hit: Hit, hover: Option<&H>, ik: &Ink, s: f32, hits: &mut Hits) {
++    let hit = H::Files(hit);
++    qt::button(p, pm, b.0, b.1, b.2, b.3, icon, label, main, hover == Some(&hit), ik, s);
++    hits.push((b.0, b.1, b.2, b.3, hit));
++}
++
++#[allow(clippy::too_many_arguments)]
++fn round(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, icon: &str, hit: Hit, hover: Option<&H>, ik: &Ink, s: f32, hits: &mut Hits) {
++    let hit = H::Files(hit);
++    if hover == Some(&hit) { qt::rbox(pm, x, y, 32.0, 32.0, 0.0, ik.control, s); }
++    glyph_f(p, pm, icon, x + 16.0, y + 16.0, 19.0, ik.sub, s, false);
++    hits.push((x, y, 32.0, 32.0, hit));
++}
++
++/// the actions, two a row; returns where they end
++#[allow(clippy::too_many_arguments)]
++fn tiles(p: &mut Painter, pm: &mut PixmapMut, (x, y, w): (f32, f32, f32), l: &[(&str, &str, Hit)], hover: Option<&H>, ik: &Ink, s: f32, hits: &mut Hits) -> f32 {
++    let tw = (w - 8.0) / 2.0;
++    for (i, (icon, name, hit)) in l.iter().enumerate() {
++        let (tx, ty) = (x + (i % 2) as f32 * (tw + 8.0), y + (i / 2) as f32 * 52.0);
++        let hit = H::Files(hit.clone());
++        qt::rbox(pm, tx, ty, tw, 44.0, 4.0, if hover == Some(&hit) { ik.control } else { ik.high }, s);
++        glyph_f(p, pm, icon, tx + 24.0, ty + 22.0, 21.0, ik.accent, s, false);
++        let t = qt::cut(p, name, 13.0, 0, tw - 52.0, s);
++        p.text_k(pm, &t, (tx + 44.0) * s, (ty + 22.0) * s, 13.0 * s, ik.text, 0);
++        hits.push((tx, ty, tw, 44.0, hit));
++    }
++    y + l.len().div_ceil(2) as f32 * 52.0
++}
++
++#[allow(clippy::too_many_arguments)]
++fn sub_page(p: &mut Painter, pm: &mut PixmapMut, (x, y, w): (f32, f32, f32), st: &State, hover: Option<&H>, ik: &Ink, s: f32, hits: &mut Hits) -> f32 {
++    match st.page {
++        Page::Fit => tiles(p, pm, (x, y, w), &[("send", "Discord · 20 MB", Hit::Do(Op::Fit(DISCORD))), ("mail", "Email · 18 MB", Hit::Do(Op::Fit(EMAIL)))], hover, ik, s, hits),
++        Page::Convert => {
++            // (only what every file held can become)
++            let l: Vec<&wc::Fmt> = wc::FORMATS.iter().filter(|f| st.files.iter().all(|x| wc::route(&ext(x), f).is_ok())).collect();
++            let names: Vec<&str> = l.iter().map(|f| f.name).collect();
++            y + qt::chips(p, pm, x, y, w, &names, usize::MAX, |i| H::Files(Hit::Format(l[i].id)), hover, ik, s, hits) + 6.0
++        }
++        Page::Cut => {
++            // (the piece kept, in the whole)
++            qt::rbox(pm, x, y, w, 8.0, 0.0, ik.control, s);
++            let (a, b) = (st.from as f32 / st.len.max(1) as f32, st.to as f32 / st.len.max(1) as f32);
++            qt::rbox(pm, x + w * a, y, (w * (b - a)).max(8.0), 8.0, 0.0, ik.accent, s);
++            for (k, (name, at)) in [("Start", st.from), ("End", st.to)].into_iter().enumerate() {
++                let ry = y + 20.0 + k as f32 * 40.0;
++                p.text_k(pm, name, x * s, (ry + 16.0) * s, 13.0 * s, ik.sub, 0);
++                p.text_k(pm, &clock(at), (x + 46.0) * s, (ry + 16.0) * s, 15.0 * s, ik.text, 5);
++                let bw = 48.0;
++                for (i, d) in [-10, -1, 1, 10].into_iter().enumerate() {
++                    let hit = if k == 0 { Hit::From(d) } else { Hit::To(d) };
++                    put(p, pm, (x + w - (4 - i) as f32 * (bw + 6.0) + 6.0, ry, bw, 32.0), "", &format!("{d:+}"), false, hit, hover, ik, s, hits);
++                }
++            }
++            put(p, pm, (x, y + 104.0, w, 38.0), "cut", &format!("Keep {}", clock(st.to - st.from)), true, Hit::Do(Op::Cut(st.from, st.to)), hover, ik, s, hits);
++            y + 148.0
++        }
++        _ => {
++            let n: usize = st.plan.iter().map(|x| x.1).sum();
++            p.text_k(pm, &format!("{n} files into {} folders. Nothing is deleted, and you can undo it", st.plan.len()), x * s, (y + 8.0) * s, 12.0 * s, ik.sub, 0);
++            let mut cy = y + 26.0;
++            for (name, n) in &st.plan {
++                glyph_f(p, pm, "folder_open", x + 12.0, cy + 10.0, 17.0, ik.accent, s, false);
++                p.text_k(pm, name, (x + 30.0) * s, (cy + 10.0) * s, 13.0 * s, ik.text, 0);
++                let t = n.to_string();
++                let tw = qt::text_w(p, &t, 13.0, 0, s);
++                p.text_k(pm, &t, (x + w - tw - 4.0) * s, (cy + 10.0) * s, 13.0 * s, ik.sub, 0);
++                cy += 24.0;
++            }
++            put(p, pm, (x, cy + 8.0, w, 38.0), "folder_open", "Organize", true, Hit::Do(Op::Organize), hover, ik, s, hits);
++            cy + 52.0
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn scratch(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("monolith-files-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
++    fn have(p: &str) -> bool { Command::new(p).arg("-version").output().is_ok() }
++    fn made(a: &[&str], to: &Path) { assert!(Command::new(a[0]).args(&a[1..]).arg(to).status().unwrap().success()); }
++    fn job(id: u64, f: &[PathBuf], op: Op) -> Result<PathBuf, String> {
++        let j = Job { id, widget: "t".into(), name: f[0].file_name().unwrap().to_string_lossy().into_owned(), src: wc::Src::Files(f.to_vec(), op), fmt: "", state: Js::Working(None, "Starting"), quality: None };
++        work(&j, f, op)
++    }
++    const FF: [&str; 6] = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi"];
++
++    /// organized and put back; a name taken stays, nothing is written over, projects are left alone
++    #[test]
++    fn organize_and_back() {
++        let d = scratch("org");
++        let (dir, log) = (d.join("in"), d.join("log.json"));
++        std::fs::create_dir_all(dir.join("Pictures")).unwrap();
++        for (n, t) in [("a.png", "a"), ("b.PDF", "b"), ("c.xyz", "c"), ("same.png", "mine"), ("Pictures/same.png", "theirs"), (".hid", "h"), ("d.part", "d")] { std::fs::write(dir.join(n), t).unwrap(); }
++        organize(&dir, &log).unwrap();
++        for n in ["Pictures/a.png", "Documents/b.PDF", "Other/c.xyz", "same.png", ".hid", "d.part"] { assert!(dir.join(n).exists(), "{n}"); }
++        assert_eq!(std::fs::read_to_string(dir.join("Pictures/same.png")).unwrap(), "theirs");
++        std::fs::write(dir.join("a.png"), "new").unwrap();
++        assert!(undo(&dir, &log).is_err());
++        assert_eq!(std::fs::read_to_string(dir.join("a.png")).unwrap(), "new");
++        std::fs::remove_file(dir.join("a.png")).unwrap();
++        undo(&dir, &log).unwrap();
++        assert_eq!(std::fs::read_to_string(dir.join("a.png")).unwrap(), "a");
++        assert!(dir.join("c.xyz").exists() && !dir.join("Other").exists() && dir.join("Pictures/same.png").exists());
++        std::fs::create_dir(dir.join(".git")).unwrap();
++        assert!(plan_of(&dir).is_empty());
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
++    #[test]
++    fn rates_keep_under() {
++        assert_eq!(rates(10_000_000, 60.0, 0.95).unwrap().2, 720);
++        assert!(rates(10_000_000, 7200.0, 0.95).is_none());
++        for len in [5.0, 60.0, 600.0] { let (v, a, _) = rates(10_000_000, len, 0.95).unwrap(); assert!((v + a) as f64 * len / 8.0 < 10_000.0); }
++    }
++
++    #[test]
++    fn pictures_and_packing() {
++        if !have("magick") { return; }
++        let d = scratch("pic");
++        let (a, b) = (d.join("my cat 100%.png"), d.join("dot.png"));
++        made(&["magick", "-size", "600x400", "plasma:fractal"], &a);
++        made(&["magick", "-size", "200x200", "xc:#e0d8c0", "-fill", "red", "-draw", "circle 100,100 100,40"], &b);
++        let before = std::fs::read(&a).unwrap();
++        let small = job(9601, &[a.clone()], Op::Compress).unwrap();
++        assert!(small == d.join("my cat 100% (small).webp") && size(&small) < size(&a), "{small:?}");
++        let cut = job(9602, &[b.clone()], Op::Cutout).unwrap();
++        let px = crate::wall::whole(&cut).unwrap();
++        assert_eq!((px.width(), px.height()), (200, 200));
++        assert_eq!((px.pixel(2, 2).unwrap().alpha(), px.pixel(100, 100).unwrap().alpha()), (0, 255));
++        assert!(job(9603, &[a.clone()], Op::Cutout).is_err());
++        assert!(job(9604, &[a.clone()], Op::Fit(DISCORD)).unwrap_err().contains("already"));
++        let pdf = job(9605, &[a.clone(), b.clone()], Op::Pdf).unwrap();
++        assert!(size(&pdf) > 0);
++        if have("7z") { assert_eq!(job(9606, &[a.clone(), b.clone()], Op::Zip).unwrap(), d.join("Archive.zip")); assert_eq!(job(9607, &[a.clone(), b.clone()], Op::Zip).unwrap(), d.join("Archive (2).zip")); }
++        assert_eq!(std::fs::read(&a).unwrap(), before);
++        assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')));
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
++    #[test]
++    fn clips_fit_cut_and_mute() {
++        if !have("ffmpeg") { return; }
++        let d = scratch("clip");
++        let f = d.join("clip.mp4");
++        // (upright and with odd sides once scaled, as a phone's)
++        made(&[&FF[..], &["-i", "testsrc2=size=406x720:rate=30:duration=14,noise=alls=60:allf=t", "-f", "lavfi", "-i", "sine=duration=14", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "6", "-pix_fmt", "yuv420p", "-c:a", "aac"]].concat(), &f);
++        assert!(size(&f) > 20_000_000, "{}", size(&f));
++        let fit = job(9611, &[f.clone()], Op::Fit(DISCORD)).unwrap();
++        assert!(size(&fit) <= 20_000_000 && size(&fit) > 5_000_000, "{}", size(&fit));
++        let cut = job(9612, &[f.clone()], Op::Cut(2, 5)).unwrap();
++        assert!((wc::length_of(9613, &cut).unwrap() - 3.0).abs() < 0.2);
++        let mute = job(9614, &[f.clone()], Op::Mute).unwrap();
++        let o = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]).arg(&mute).output().unwrap();
++        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "video");
++        assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')));
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
++    /// each page as drawn, nothing outside its room ($FILES_SHOTS: a folder the pictures are kept in)
++    #[test]
++    fn as_drawn() {
++        let d = scratch("draw");
++        for n in ["Holiday clip.mp4", "cat.png"] { std::fs::write(d.join(n), vec![0u8; 3_870_000]).unwrap(); }
++        let mut p = Painter::new();
++        let (w, h) = (424.0f32, 604.0f32);
++        let mut shot = |name: &str| {
++            let mut px = tiny_skia::Pixmap::new(w as u32 * 2, h as u32 * 2).unwrap();
++            px.fill(tiny_skia::Color::from_rgba8(12, 12, 14, 255));
++            let mut hits = Vec::new();
++            paint(&mut p, &mut px.as_mut(), 2.0, (0.0, 0.0, w, h), None, &mut hits);
++            assert!(!hits.is_empty() && hits.iter().all(|x| x.0 >= 0.0 && x.0 + x.2 <= w + 0.5 && x.1 + x.3 <= h + 0.5), "{name}");
++            if let Ok(dir) = std::env::var("FILES_SHOTS") { px.save_png(format!("{dir}/{name}.png")).unwrap(); }
++        };
++        shot("empty");
++        let f = d.join("Holiday clip.mp4");
++        let src = wc::Src::Files(vec![f.clone()], Op::Fit(DISCORD));
++        for (id, state) in [(9620, Js::Done(d.join("cat.png"))), (9621, Js::Failed("It fits already (3.9 MB)".into())), (9622, Js::Working(Some(0.42), "Preparing for Discord"))] { wc::lock(&wc::JOBS).push(Job { id, widget: LIST.into(), name: "Holiday clip.mp4".into(), src: src.clone(), fmt: "", state, quality: None }); }
++        let set = |files: Vec<PathBuf>, page, plan| { let mut st = wc::lock(&ST); (st.files, st.page, st.len, st.from, st.to, st.plan) = (files, page, 95, 12, 60, plan); };
++        for (n, g) in [("video", Page::Main), ("fit", Page::Fit), ("convert", Page::Convert), ("trim", Page::Cut)] { set(vec![f.clone()], g, Vec::new()); shot(n); }
++        set(vec![d.join("cat.png")], Page::Main, Vec::new()); shot("picture");
++        set(vec![d.clone()], Page::Organize, vec![("Audio", 5), ("Documents", 12), ("Pictures", 21), ("Videos", 9)]); shot("organize");
++        wc::lock(&wc::JOBS).retain(|j| j.widget != LIST);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
+diff --git a/monolith/native/bar/src/quicktools.rs b/monolith/native/bar/src/quicktools.rs
+index 071772c..8dcaa8b 100644
+--- a/monolith/native/bar/src/quicktools.rs
++++ b/monolith/native/bar/src/quicktools.rs
+@@ -35,6 +35,8 @@ pub enum Hit {
+     DTool(&'static str), Ink(usize), Size, Undo, Redo, Clear, CopyDrawing, PasteDrawing, SaveDrawing, Grid, Snap, ZoomOut, Zoom100, ZoomIn, Fit, Pad,
+     /// the whiteboard: this drawing on the whole screen
+     Board,
++    // files (quickfiles.rs)
++    Files(crate::quickfiles::Hit),
+ }
+ 
+ /// each tool's own state, kept while the shell runs (what's typed, what's picked)
+@@ -291,20 +293,20 @@ pub fn calc_history() -> Vec<(String, String)> {
+ 
+ fn alpha(c: Color, a: f32) -> Color { let mut x = c; x.set_alpha((x.alpha() * a).clamp(0.0, 1.0)); x }
+ 
+-struct Ink { text: Color, sub: Color, accent: Color, on_accent: Color, container: Color, high: Color, control: Color, acc_box: Color, on_acc_box: Color }
+-fn ink(p: &Painter) -> Ink {
++pub(crate) struct Ink { pub text: Color, pub sub: Color, pub accent: Color, pub on_accent: Color, pub container: Color, pub high: Color, pub control: Color, pub acc_box: Color, pub on_acc_box: Color }
++pub(crate) fn ink(p: &Painter) -> Ink {
+     let c = &p.colors;
+     Ink { text: c.text, sub: c.m("on_surface_variant", (160, 160, 160), 1.0), accent: c.accent, on_accent: c.m("on_primary", (0, 0, 0), 1.0),
+         container: c.m("surface_container", (5, 5, 5), 1.0), high: c.m("surface_container_high", (26, 26, 26), 1.0), control: c.m("surface_container_highest", (42, 42, 42), 1.0),
+         acc_box: c.m("primary_container", (60, 60, 80), 1.0), on_acc_box: c.m("on_primary_container", (230, 230, 240), 1.0) }
+ }
+ 
+-fn rbox(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, extra: f32, col: Color, s: f32) {
++pub(crate) fn rbox(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, extra: f32, col: Color, s: f32) {
+     let r = crate::draw::theme_corner(h.min(w), extra);
+     crate::draw::capped(r * s, || Painter::pill(pm, x * s, y * s, w * s, h * s, w.min(h) / 2.0 * s, col));
+ }
+-fn text_w(p: &mut Painter, t: &str, px: f32, k: u8, s: f32) -> f32 { p.width_k(t, px * s, k) / s }
+-fn cut(p: &mut Painter, t: &str, px: f32, k: u8, room: f32, s: f32) -> String {
++pub(crate) fn text_w(p: &mut Painter, t: &str, px: f32, k: u8, s: f32) -> f32 { p.width_k(t, px * s, k) / s }
++pub(crate) fn cut(p: &mut Painter, t: &str, px: f32, k: u8, room: f32, s: f32) -> String {
+     let mut t = t.to_string();
+     if text_w(p, &t, px, k, s) <= room { return t; }
+     while t.chars().count() > 1 && text_w(p, &format!("{t}…"), px, k, s) > room { t.pop(); }
+@@ -320,7 +322,7 @@ fn chip(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, h: f32, label: &str
+ }
+ /// chips that wrap onto more lines; returns their height
+ #[allow(clippy::too_many_arguments)]
+-fn chips(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, labels: &[&str], on: usize, hit: impl Fn(usize) -> Hit, hover: Option<&Hit>, ik: &Ink, s: f32, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> f32 {
++pub(crate) fn chips(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, labels: &[&str], on: usize, hit: impl Fn(usize) -> Hit, hover: Option<&Hit>, ik: &Ink, s: f32, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> f32 {
+     let (mut cx, mut cy) = (x, y);
+     let h = 28.0;
+     for (i, l) in labels.iter().enumerate() {
+@@ -335,7 +337,7 @@ fn chips(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, labels: &[
+ }
+ /// a button: icon and words, the accent one when it's the main thing
+ #[allow(clippy::too_many_arguments)]
+-fn button(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, icon: &str, label: &str, primary: bool, lit: bool, ik: &Ink, s: f32) {
++pub(crate) fn button(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, icon: &str, label: &str, primary: bool, lit: bool, ik: &Ink, s: f32) {
+     rbox(pm, x, y, w, h, 0.0, if primary { if lit { alpha(ik.accent, 0.85) } else { ik.accent } } else if lit { ik.control } else { ik.high }, s);
+     let fg = if primary { ik.on_accent } else { ik.text };
+     let tw = text_w(p, label, 13.0, 5, s) + if icon.is_empty() { 0.0 } else { 24.0 };
+@@ -343,9 +345,9 @@ fn button(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, i
+     if !icon.is_empty() { glyph_f(p, pm, icon, tx + 9.0, y + h / 2.0, 18.0, fg, s, primary); tx += 24.0; }
+     p.text_k(pm, label, tx * s, (y + h / 2.0) * s, 13.0 * s, fg, 5);
+ }
+-fn title(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, t: &str, ik: &Ink, s: f32) { p.text_k(pm, t, x * s, (y + 11.0) * s, 16.0 * s, ik.text, 5); }
++pub(crate) fn title(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, t: &str, ik: &Ink, s: f32) { p.text_k(pm, t, x * s, (y + 11.0) * s, 16.0 * s, ik.text, 5); }
+ 
+-fn ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, frac: f32, col: Color, track: Color, s: f32) {
++pub(crate) fn ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, frac: f32, col: Color, track: Color, s: f32) {
+     let stroke = |pm: &mut PixmapMut, a0: f32, a1: f32, col: Color| {
+         let mut pb = PathBuilder::new();
+         let n = ((a1 - a0).abs() / 0.05).ceil().max(2.0) as usize;
+@@ -379,6 +381,7 @@ pub fn paint(p: &mut Painter, pm: &mut PixmapMut, s: f32, tool: &str, cb: (f32,
+             "notes" => notes(p, &mut lm, s, room, st, d, hover, &mut hits),
+             "timer" => timer(p, &mut lm, s, room, st, d, hover, &mut hits),
+             "usage" => usage(p, &mut lm, s, room, st, d, hover, &mut hits),
++            "files" => crate::quickfiles::paint(p, &mut lm, s, room, hover, &mut hits),
+             "draw" => draw(p, &mut lm, s, room, st, hover, &mut hits),
+             _ => {}
+         }
+diff --git a/monolith/native/bar/src/wconvert.rs b/monolith/native/bar/src/wconvert.rs
+index 0c96ac6..f66a7b5 100644
+--- a/monolith/native/bar/src/wconvert.rs
++++ b/monolith/native/bar/src/wconvert.rs
+@@ -73,7 +73,7 @@ pub enum State {
+ impl State { fn finished(&self) -> bool { matches!(self, State::Done(_) | State::Failed(_) | State::Stopped) } }
+ 
+ #[derive(Clone, Debug, PartialEq)]
+-pub enum Src { File(PathBuf), Link(String) }
++pub enum Src { File(PathBuf), Link(String), /* Quick access's Files tool (quickfiles.rs) */ Files(Vec<PathBuf>, crate::quickfiles::Op) }
+ 
+ #[derive(Clone, Debug)]
+ pub struct Job { pub id: u64, pub widget: String, pub name: String, pub src: Src, pub fmt: &'static str, pub state: State,
+@@ -81,7 +81,7 @@ pub struct Job { pub id: u64, pub widget: String, pub name: String, pub src: Src
+     /// video's height; 0 the best there is. None: the Convert widget's own (best sound, 1080p)
+     pub quality: Option<u32> }
+ 
+-static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
++pub(crate) static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+ static NEXT: AtomicU64 = AtomicU64::new(1);
+ static GEN: AtomicU64 = AtomicU64::new(0);
+ static WORKING: AtomicBool = AtomicBool::new(false);
+@@ -107,8 +107,8 @@ pub fn menu_key(tab: usize) -> &'static str { if tab == 10 { "tools.download" }
+ 
+ pub static REDRAW: OnceLock<calloop::channel::Sender<()>> = OnceLock::new();
+ 
+-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+-fn changed() {
++pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
++pub(crate) fn changed() {
+     GEN.fetch_add(1, Ordering::SeqCst);
+     if let Some(tx) = REDRAW.get() { let _ = tx.send(()); }
+ }
+@@ -132,7 +132,7 @@ fn note(widget: &str, text: Option<&str>) {
+ }
+ 
+ /// a widget's jobs, newest first
+-fn list(widget: &str) -> Vec<Job> { lock(&JOBS).iter().rev().filter(|j| j.widget == widget).cloned().collect() }
++pub(crate) fn list(widget: &str) -> Vec<Job> { lock(&JOBS).iter().rev().filter(|j| j.widget == widget).cloned().collect() }
+ 
+ /// What was dropped on widget `widget` or pasted there (a list of files, links, or text with links
+ /// in it): a job for each, made as `to` (a link: as video when a picture format is picked). How many
+@@ -164,6 +164,17 @@ fn let_go(j: &mut Vec<Job>) {
+     j.retain(|x| { let go = over > 0 && x.state.finished(); if go { over -= 1; } !go });
+ }
+ 
++/// what Quick access's Files tool does with files, as a job
++pub fn add_op(widget: &str, files: Vec<PathBuf>, op: crate::quickfiles::Op) {
++    let name = match &files[..] { [f] => f.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(), l => format!("{} files", l.len()) };
++    let mut j = lock(&JOBS);
++    j.push(Job { id: NEXT.fetch_add(1, Ordering::SeqCst), widget: widget.into(), name, src: Src::Files(files, op), fmt: "", state: State::Waiting, quality: None });
++    let_go(&mut j);
++    drop(j);
++    changed();
++    kick();
++}
++
+ /// one link saved as `to` at `quality` (the Download widget's button)
+ pub fn add_link(widget: &str, to: &'static Fmt, quality: u32, url: &str) {
+     let mut j = lock(&JOBS);
+@@ -232,7 +243,7 @@ fn link_name(url: &str) -> String {
+ 
+ /// a job's progress, drawn again when it moved a percent (or it does something else now), 12 times
+ /// a second at most
+-fn progress(id: u64, frac: Option<f32>, what: &'static str) {
++pub(crate) fn progress(id: u64, frac: Option<f32>, what: &'static str) {
+     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+     let frac = frac.map(|f| f.clamp(0.0, 1.0));
+     let mut j = lock(&JOBS);
+@@ -291,7 +302,7 @@ fn work(job: &Job) -> Result<PathBuf, String> {
+     let (tx, rx) = mpsc::channel();
+     let j = job.clone();
+     std::thread::spawn(move || {
+-        let out = match &j.src { Src::File(f) => convert_file(&j, f), Src::Link(u) => fetch_link(&j, u) };
++        let out = match &j.src { Src::File(f) => convert_file(&j, f), Src::Link(u) => fetch_link(&j, u), Src::Files(f, op) => crate::quickfiles::work(&j, f, *op) };
+         lock(&CANCELLED).retain(|x| *x != j.id);
+         let _ = tx.send(out);
+     });
+@@ -330,6 +341,7 @@ fn kick() {
+         let mut j = lock(&JOBS);
+         if let Some(x) = j.iter_mut().find(|x| x.id == job.id) {
+             match out { Ok(p) => x.state = State::Done(p), Err(e) => if x.state != State::Stopped { x.state = State::Failed(e) } }
++            crate::quickfiles::tell(x);
+         }
+         drop(j);
+         changed();
+@@ -455,7 +467,7 @@ pub fn place(tmp: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, S
+ }
+ 
+ /// job `id`'s result put where it belongs, unless it was cancelled meanwhile (nothing is left then)
+-fn save(id: u64, tmp: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
++pub(crate) fn save(id: u64, tmp: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
+     if stopped(id) { let _ = std::fs::remove_file(tmp); return Err("Stopped".into()); }
+     place(tmp, dir, stem, ext)
+ }
+@@ -482,7 +494,7 @@ fn download_dir_from(dirs: &str, home: &str) -> Option<PathBuf> {
+ 
+ /// A program run for job `id` in its own process group (Cancel stops what it starts too); its
+ /// output's lines to `line` as they come. Err: why it failed (its last words, shortened)
+-fn run(id: u64, cmd: &mut Command, mut line: impl FnMut(&str)) -> Result<(), String> {
++pub(crate) fn run(id: u64, cmd: &mut Command, mut line: impl FnMut(&str)) -> Result<(), String> {
+     use std::os::unix::process::CommandExt;
+     if stopped(id) { return Err("Stopped".into()); }
+     let prog = cmd.get_program().to_string_lossy().into_owned();
+@@ -544,7 +556,7 @@ pub fn short_error(said: &str) -> String {
+ 
+ /// how long a song or video is, seconds. Only for showing how far it is: not told in 15 s, it's
+ /// made without (a bar that shows no percent)
+-fn length_of(id: u64, f: &Path) -> Option<f64> {
++pub(crate) fn length_of(id: u64, f: &Path) -> Option<f64> {
+     let mut c = Command::new("ffprobe");
+     c.args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"]).arg(f);
+     number_from(id, c, Duration::from_secs(15))
+@@ -580,7 +592,12 @@ fn ffmpeg(id: u64, src: &Path, out: &Path, to: &str) -> Result<(), String> {
+ }
+ 
+ /// a hidden name for what's being made in `dir` (its own extension: the tools go by it)
+-fn part_in(dir: &Path, id: u64, ext: &str) -> PathBuf { dir.join(format!(".monolith-convert-{}-{id}.{ext}", std::process::id())) }
++pub(crate) fn part_in(dir: &Path, id: u64, ext: &str) -> PathBuf { dir.join(format!(".monolith-convert-{}-{id}.{ext}", std::process::id())) }
++
++/// where a file's result goes: beside it; a folder that can't be written in (a CD, someone else's): Downloads
++pub(crate) fn beside(src: &Path) -> PathBuf {
++    src.parent().map(Path::to_path_buf).filter(|d| writable(d)).unwrap_or_else(|| { let d = downloads(); let _ = std::fs::create_dir_all(&d); d })
++}
+ 
+ fn convert_file(job: &Job, src: &Path) -> Result<PathBuf, String> {
+     let to = fmt(job.fmt);
+@@ -588,8 +605,7 @@ fn convert_file(job: &Job, src: &Path) -> Result<PathBuf, String> {
+     let tool = route(&ext, to)?;
+     if !src.is_file() { return Err("It's gone".into()); }
+     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "converted".into());
+-    // (beside it; a folder that can't be written in (a CD, someone else's): Downloads)
+-    let dir = src.parent().map(Path::to_path_buf).filter(|d| writable(d)).unwrap_or_else(|| { let d = downloads(); let _ = std::fs::create_dir_all(&d); d });
++    let dir = beside(src);
+     let tmp = part_in(&dir, job.id, to.id);
+     let done = match tool {
+         Tool::Magick => { progress(job.id, None, "Converting"); run(job.id, Command::new("magick").args(magick_args(src, &tmp, to.id)), |_| {}) }

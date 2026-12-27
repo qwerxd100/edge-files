@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""the work edge-files does, on files made here: python3 test.py"""
+import subprocess, sys, tempfile, unittest
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+sys_loader = SourceFileLoader("edge_files", str(here / "edge-files"))
+sys.dont_write_bytecode = True
+e = module_from_spec(spec_from_loader("edge_files", sys_loader)); sys_loader.exec_module(e)
+
+def sh(*a): subprocess.run([str(x) for x in a], check=True, stdin=subprocess.DEVNULL)
+
+class Work(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.d = Path(t.name) / "in"; self.d.mkdir()
+        e.JOURNAL = Path(t.name) / "log.json"
+    def do(self, work, *files):
+        j = e.Job(list(files), "", work); j.go()
+        self.assertEqual([x for x in self.d.iterdir() if x.name.startswith(".edge")], [])
+        if j.state != "done": raise e.Failed(j.error)
+        return j.out
+
+    def test_organize_and_back(self):
+        d = self.d; (d / "Pictures").mkdir()
+        for n, t in {"a.png": "a", "b.PDF": "b", "c.xyz": "c", "same.png": "mine", "Pictures/same.png": "theirs", ".hid": "h", "d.part": "d"}.items(): (d / n).write_text(t)
+        self.do(e.organize, d)
+        for n in "Pictures/a.png", "Documents/b.PDF", "Other/c.xyz", "same.png", ".hid", "d.part": self.assertTrue((d / n).exists(), n)
+        self.assertEqual((d / "Pictures/same.png").read_text(), "theirs")
+        (d / "a.png").write_text("new")
+        with self.assertRaises(e.Failed): self.do(e.undo, d)
+        self.assertEqual((d / "a.png").read_text(), "new")
+        (d / "a.png").unlink(); self.do(e.undo, d)
+        self.assertEqual((d / "a.png").read_text(), "a")
+        self.assertTrue((d / "c.xyz").exists() and not (d / "Other").exists())
+        (d / ".git").mkdir(); self.assertEqual(e.plan(d), [])
+        self.assertEqual(e.plan(Path.home()), [])
+
+    def test_pictures(self):
+        a, b = self.d / "my cat 100%.png", self.d / "dot.png"
+        sh(e.MAGICK, "-size", "600x400", "plasma:fractal", a)
+        sh(e.MAGICK, "-size", "200x200", "xc:#e0d8c0", "-fill", "red", "-draw", "circle 100,100 100,40", b)
+        before = a.read_bytes()
+        small = self.do(e.compress, a)
+        self.assertEqual(small.name, "my cat 100% (small).webp"); self.assertLess(e.size(small), e.size(a))
+        out = self.do(e.cutout, b)
+        px = subprocess.check_output([e.MAGICK, str(out), "-format", "%w %h %[fx:p{2,2}.a] %[fx:p{100,100}.a]", "info:"], text=True)
+        self.assertEqual(px.split(), ["200", "200", "0", "1"])
+        for w in e.cutout, e.fit(e.DISCORD):
+            with self.assertRaises(e.Failed): self.do(w, a)
+        self.assertEqual(self.do(e.convert("jpg"), a).suffix, ".jpg")
+        joined = self.do(e.pdf, a, b); self.do(e.pdf, joined, joined)
+        self.assertEqual([self.do(e.pack, a, b).name for _ in "12"], ["Archive.zip", "Archive (2).zip"])
+        self.assertEqual(a.read_bytes(), before)
+
+    @unittest.skipUnless(e.shutil.which("tesseract"), "no tesseract")
+    def test_text(self):
+        t, e.shutil.which = self.d / "words.png", lambda x, w=e.shutil.which: None if x == "wl-copy" else w(x)
+        sh(e.MAGICK, "-size", "600x120", "-background", "white", "-fill", "black", "-pointsize", "48", "-gravity", "center", "label:Hello world", t)
+        self.assertIn("Hello world", self.do(e.text, t).read_text())
+
+    def test_clips(self):
+        f = self.d / "clip.mp4"
+        sh("ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=406x720:rate=30:duration=14,noise=alls=60:allf=t", "-f", "lavfi", "-i", "sine=duration=14", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "6", "-pix_fmt", "yuv420p", "-c:a", "aac", f)
+        self.assertGreater(e.size(f), 20_000_000)
+        fit = self.do(e.fit(e.DISCORD), f)
+        self.assertTrue(5_000_000 < e.size(fit) <= 20_000_000)
+        cut = self.do(e.cut(2, 5), f); self.assertAlmostEqual(e.length(cut), 3, delta=0.2)
+        kinds = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(self.do(e.mute, cut))], text=True)
+        self.assertEqual(kinds.strip(), "video")
+        for to in "mp3", "gif": self.do(e.convert(to), cut)
+
+    def test_stop(self):
+        j = e.Job([self.d], "", lambda j: j.run("sleep", "20"))
+        e.threading.Timer(0.3, j.stop).start(); j.go()
+        self.assertEqual(j.state, "stopped")
+
+    def test_zoom(self):
+        z = e.Zoom(None, 200, 100); z.at(2, 150, 40)
+        self.assertEqual(((150 - z.x) / z.z, (40 - z.y) / z.z), (150, 40))
+        z.at(0.01, 199, 0); self.assertEqual((z.z, z.x, z.y), (1, 0, 0))
+
+if __name__ == "__main__": unittest.main()

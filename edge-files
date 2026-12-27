@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""edge-files: drag files to the right edge of the screen, a menu comes out: compress, fit under
+Discord's limit, convert, trim, remove a background, pin a picture over your windows...
+Results are saved beside the original, never over a file."""
+import ctypes, itertools, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading
+from collections import Counter
+from pathlib import Path
+
+# (gtk4-layer-shell has to be loaded before GTK loads libwayland)
+try: ctypes.CDLL("libgtk4-layer-shell.so.0")
+except OSError: pass
+import gi
+for n, v in ("Gtk", "4.0"), ("Gdk", "4.0"), ("Graphene", "1.0"): gi.require_version(n, v)
+from gi.repository import Gdk, Gio, GLib, Graphene, Gtk
+try:
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as Layer
+except (ValueError, ImportError): Layer = None
+
+DISCORD, EMAIL = 20, 18  # MB: Discord's limit, and what mail servers take once it's encoded
+PICTURE = set("png jpg jpeg webp avif bmp tif tiff heic heif jxl svg ico gif".split())
+SOUND = set("mp3 ogg oga opus flac wav m4a aac wma aiff".split())
+VIDEO = set("mp4 mkv webm mov avi m4v mpg mpeg wmv flv ts 3gp ogv".split())
+FOLDERS = {"Documents": "pdf doc docx odt rtf txt md xls xlsx ods csv ppt pptx odp epub fb2 djvu".split(),
+           "Archives": "zip rar 7z tar gz xz zst bz2 tgz".split(),
+           "Programs": "appimage deb rpm flatpakref exe msi apk jar iso".split()}
+
+class Failed(Exception): pass
+
+# ── files ──
+
+def ext(f): return f.suffix[1:].lower()
+def kind(f):
+    if f.is_dir(): return "dir"
+    e = ext(f)
+    return "pdf" if e == "pdf" else "picture" if e in PICTURE else "sound" if e in SOUND else "video" if e in VIDEO else "other"
+def size(f):
+    try: return f.stat().st_size
+    except OSError: return 0
+def human(b): return f"{b / 1e9:.2f} GB" if b >= 1e9 else f"{b / 1e6:.1f} MB" if b >= 1e6 else f"{-(-b // 1000)} KB"
+def clock(s): return f"{int(s) // 60}:{int(s) % 60:02}"
+def taken(p): return p.exists() or p.is_symlink()
+
+def place(tmp, folder, stem, e):
+    """a finished file given its name: the first one free, never over another file"""
+    while len(stem.encode()) > 230: stem = stem[:-1]
+    for n in itertools.count(1):
+        to = folder / (f"{stem}.{e}" if n == 1 else f"{stem} ({n}).{e}")
+        if taken(to): continue
+        try: os.link(tmp, to)
+        except FileExistsError: continue
+        except OSError:  # a drive without links (FAT)
+            if taken(to): continue
+            os.rename(tmp, to)
+            return to
+        os.unlink(tmp)
+        return to
+
+def beside(f):
+    """the file's own folder; one that can't be written in (a CD, someone else's): Downloads"""
+    if os.access(f.parent, os.W_OK): return f.parent
+    d = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or Path.home())
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+# ── jobs: one at a time ──
+
+class Job:
+    ids = itertools.count(1)
+    def __init__(self, files, doing, work):
+        self.id, self.files, self.doing, self.work = next(Job.ids), files, doing, work
+        self.name = files[0].name if len(files) == 1 else f"{len(files)} files"
+        self.state, self.frac, self.out, self.error, self.proc, self.stopped = "waiting", None, None, "", None, False
+        self.changed = lambda: None
+
+    def progress(self, frac):
+        pc = lambda x: None if x is None else int(x * 100)
+        if pc(frac) != pc(self.frac): self.frac = frac; self.changed()
+
+    def stop(self):
+        self.stopped = True
+        p = self.proc
+        if p and p.poll() is None:
+            try: os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError: pass
+
+    def run(self, *cmd, line=None):
+        """a program in its own process group, so stopping it stops what it started too"""
+        if self.stopped: raise Failed("Stopped")
+        with tempfile.TemporaryFile() as err:
+            try: p = self.proc = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, start_new_session=True)
+            except FileNotFoundError: raise Failed(f"Needs {cmd[0]}, which isn't installed")
+            if self.stopped: self.stop()
+            said = []
+            with p.stdout:
+                for l in p.stdout:
+                    l = l.decode(errors="replace")
+                    if line: line(l)
+                    else: said.append(l)
+            code = p.wait()
+            if self.stopped: raise Failed("Stopped")
+            if code:
+                err.seek(0)
+                why = err.read().decode(errors="replace").strip().splitlines()
+                raise Failed(why[-1].split(" @ ")[0][-120:] if why else f"{cmd[0]} stopped (code {code})")
+            return "".join(said)
+
+    def go(self):
+        if self.stopped: self.state = "stopped"; return self.changed()
+        self.state = "working"; self.changed()
+        try:
+            if not all(f.exists() for f in self.files): raise Failed("It's gone")
+            self.out = self.work(self)
+            self.state = "done"
+        except Exception as e:
+            self.state, self.error = "stopped" if self.stopped else "failed", str(e)
+        self.changed()
+
+def make(job, stem, e, work):
+    """a result made under a hidden name, then given its own beside the original"""
+    folder = beside(job.files[0])
+    tmp = folder / f".edge-files-{os.getpid()}-{job.id}.{e}"
+    try:
+        work(tmp)
+        if not size(tmp): raise Failed("Nothing came out")
+        if job.stopped: raise Failed("Stopped")
+        return place(tmp, folder, stem, e)
+    finally: tmp.unlink(missing_ok=True)
+
+# ── the work ──
+
+MAGICK = "magick" if shutil.which("magick") else "convert"
+def first(f): return f"{f}[0]"  # (a picture that moves has several)
+def smaller(f, t):
+    if size(t) >= size(f): raise Failed("It's as small as it gets already")
+
+def length(f):
+    try: return float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(f)], capture_output=True, timeout=15).stdout)
+    except (ValueError, OSError, subprocess.TimeoutExpired): return 0.0
+
+def picture(job, f, t, quality, percent=100): job.run(MAGICK, first(f), "-auto-orient", "-resize", f"{percent}%", "-quality", quality, t)
+
+def ffmpeg(job, f, t, args, pre=(), secs=None, span=(0.0, 1.0)):
+    secs = secs or length(f)
+    def line(l):
+        k, _, v = l.strip().partition("=")
+        if k == "out_time_us" and v.lstrip("-").isdigit() and secs: job.progress(span[0] + (span[1] - span[0]) * min(1, max(0, int(v) / 1e6 / secs)))
+    job.run("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *pre, "-i", f, *args, "-progress", "pipe:1", "-nostats", t, line=line)
+
+def scale(side):
+    """at most `side` px on the shorter side, both even (H.264 takes nothing else)"""
+    return f"scale='if(gt(iw,ih),-2,trunc(min({side},iw)/2)*2)':'if(gt(iw,ih),trunc(min({side},ih)/2)*2,-2)'"
+MAP = ["-map", "0:v:0", "-map", "0:a?"]
+def h264(crf, vf, sound): return [*MAP, "-c:v", "libx264", "-crf", crf, "-preset", "medium", "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", sound, "-movflags", "+faststart"]
+EVEN = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+def compress(job):
+    f, k = job.files[0], kind(job.files[0])
+    e = {"pdf": "pdf", "sound": "mp3", "video": "mp4"}.get(k) or {"jpg": "jpg", "jpeg": "jpg", "gif": "gif"}.get(ext(f), "webp")
+    def work(t):
+        # (Ghostscript numbers pages into a name with a % in it)
+        if k == "pdf": job.run("gs", "-q", "-dSAFER", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/ebook", "-sOutputFile=" + str(t).replace("%", "%%"), "-f", f)
+        elif k == "sound": ffmpeg(job, f, t, ["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "128k"])
+        elif k == "video": ffmpeg(job, f, t, h264(28, scale(1080), "128k"))
+        elif e == "gif": job.run(MAGICK, f, "-coalesce", "-fuzz", "5%", "-layers", "optimize", t)
+        else: picture(job, f, t, 76)
+        smaller(f, t)
+    return make(job, f"{f.stem} (small)", e, work)
+
+def rates(most, secs, share):
+    """kbit/s of picture and sound, and the shorter side, that keep `secs` under `most` bytes"""
+    total = most * 8 / 1000 / secs * share
+    sound = 128 if total > 800 else 64 if total > 300 else 32
+    v = total - sound
+    if v < 60: raise Failed("Too long to fit")
+    return int(min(v, 12000)), sound, 1080 if v > 2500 else 720 if v > 1000 else 480 if v > 400 else 360
+
+def fit(mb):
+    most = mb * 1_000_000
+    def work_for(job):
+        f, k = job.files[0], kind(job.files[0])
+        if size(f) <= most: raise Failed(f"It fits already ({human(size(f))})")
+        secs = 0 if k == "picture" else length(f)
+        if k != "picture" and not secs: raise Failed("Can't tell how long it is")
+        def pictures(t):
+            for q, part in (88, 100), (78, 100), (72, 75), (68, 50), (62, 35), (50, 25):
+                picture(job, f, t, q, part)
+                if size(t) <= most: return
+        def sound(t):
+            kbit = int(min(most * 0.96 * 8 / 1000 / secs, 192))
+            if kbit < 32: raise Failed("Too long to fit")
+            ffmpeg(job, f, t, ["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", f"{kbit}k"], secs=secs)
+        def video(t):
+            with tempfile.TemporaryDirectory() as d:
+                for share in 0.95, 0.82:  # (x264 lands a little over now and then: once more, lower)
+                    v, a, side = rates(most, secs, share)
+                    both = ["-map", "0:v:0", "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v", f"{v}k", "-vf", scale(side), "-passlogfile", f"{d}/log", "-pass"]
+                    ffmpeg(job, f, "/dev/null", [*both, 1, "-an", "-f", "null"], secs=secs, span=(0, 0.4))
+                    ffmpeg(job, f, t, [*both, 2, "-map", "0:a?", "-c:a", "aac", "-b:a", f"{a}k", "-movflags", "+faststart"], secs=secs, span=(0.4, 1))
+                    if size(t) <= most: return
+        def work(t):
+            {"picture": pictures, "sound": sound}.get(k, video)(t)
+            if size(t) > most: raise Failed(f"Can't get it under {mb} MB")
+        e = {"sound": "mp3", "video": "mp4"}.get(k) or ("jpg" if ext(f) in ("jpg", "jpeg") else "webp")
+        return make(job, f"{f.stem} ({'Discord' if mb == DISCORD else 'email'})", e, work)
+    return work_for
+
+SOUNDS = {"mp3": ["-c:a", "libmp3lame", "-q:a", "2"], "ogg": ["-c:a", "libvorbis", "-q:a", "6"], "opus": ["-c:a", "libopus", "-b:a", "128k"],
+          "flac": ["-c:a", "flac"], "wav": ["-c:a", "pcm_s16le"], "m4a": ["-c:a", "aac", "-b:a", "192k"]}
+VIDEOS = {"mp4": h264(20, EVEN, "160k"), "webm": [*MAP, "-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-c:a", "libopus", "-b:a", "128k"],
+          "mkv": [*MAP, "-c", "copy"], "gif": ["-vf", "fps=12,scale='min(480,iw)':-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0", "-an"]}
+FORMATS = {"picture": ["png", "jpg", "webp", "avif"], "sound": list(SOUNDS), "video": [*VIDEOS, *SOUNDS]}
+
+def convert(to):
+    def work_for(job):
+        f = job.files[0]
+        def work(t):
+            if kind(f) == "picture": job.run(MAGICK, first(f), "-auto-orient", *(["-background", "white", "-alpha", "remove"] if to == "jpg" else []), "-quality", 100 if to == "png" else 90, t)
+            else: ffmpeg(job, f, t, VIDEOS.get(to) or ["-map", "0:a:0", *SOUNDS[to]])
+        return make(job, f.stem, to, work)
+    return work_for
+
+def cut(a, b):
+    def work_for(job):
+        f = job.files[0]
+        sound = kind(f) == "sound"
+        args = ["-map", "0:a:0", "-c", "copy"] if sound else h264(20, EVEN, "160k")
+        return make(job, f"{f.stem} (cut)", ext(f) if sound else "mp4", lambda t: ffmpeg(job, f, t, args, pre=["-ss", a, "-to", b], secs=b - a))
+    return work_for
+
+def mute(job):
+    f = job.files[0]
+    return make(job, f"{f.stem} (no sound)", ext(f), lambda t: ffmpeg(job, f, t, ["-map", "0:v:0", "-c", "copy", "-an"]))
+
+def cutout(job):
+    # shortcut: one plain colour touching the edges only, a segmentation model for photos
+    f = job.files[0]
+    def work(t):
+        corners = [f"p{{{x},{y}}}" for x in ("0", "w-1") for y in ("0", "h-1")]
+        fmt = " ".join(f"%[fx:round(255*{c}.{ch})]" for c in corners for ch in "rgba")
+        v = [int(float(x)) for x in job.run(MAGICK, first(f), "-auto-orient", "-format", fmt, "info:").split()]
+        c = [v[i:i + 4] for i in range(0, 16, 4)]
+        if any(x[3] < 250 for x in c): raise Failed("It has no background already")
+        if any(abs(x[i] - c[0][i]) > 24 for x in c for i in range(3)): raise Failed("Works on a plain, one-colour background only")
+        job.run(MAGICK, first(f), "-auto-orient", "-bordercolor", "rgb({},{},{})".format(*c[0]), "-border", "1", "-alpha", "set", "-fuzz", "9%", "-fill", "none", "-draw", "alpha 0,0 floodfill", "-shave", "1x1", t)
+    return make(job, f"{f.stem} (no background)", "png", work)
+
+def text(job):
+    f = job.files[0]
+    def work(t):
+        if kind(f) == "pdf": s = job.run("pdftotext", "-layout", f, "-")
+        else:
+            langs = [l for l in job.run("tesseract", "--list-langs").split("\n")[1:] if l and l != "osd"]
+            with tempfile.TemporaryDirectory() as d:  # (Tesseract doesn't read every kind of picture)
+                job.run(MAGICK, first(f), "-auto-orient", f"{d}/a.png")
+                s = job.run("tesseract", f"{d}/a.png", "-", *(["-l", "+".join(langs)] if langs else []))
+        if not s.strip(): raise Failed("No text in it")
+        t.write_text(s)
+        if shutil.which("wl-copy"): subprocess.run(["wl-copy"], input=s.encode())
+    return make(job, f"{f.stem} (text)", "txt", work)
+
+def pack(job): return make(job, job.name if len(job.files) == 1 else "Archive", "zip", lambda t: job.run("7z", "a", "-tzip", "-spd", "-bso0", "-bsp0", "-y", t, "--", *job.files))
+
+def pdf(job):
+    if kind(job.files[0]) == "pdf": return make(job, "Joined", "pdf", lambda t: job.run("pdfunite", *job.files, t))
+    return make(job, job.files[0].stem, "pdf", lambda t: job.run(MAGICK, *map(first, job.files), "-auto-orient", "-background", "white", "-alpha", "remove", t))
+
+# ── a folder's files into folders by kind ──
+
+JOURNAL = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "edge-files/organized.json"
+def journal():
+    try: return json.loads(JOURNAL.read_text())
+    except (OSError, ValueError): return {}
+def keep(j):
+    JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+    tmp = JOURNAL.with_suffix(".tmp")
+    tmp.write_text(json.dumps(j))
+    tmp.replace(JOURNAL)
+
+def group(f):
+    k = kind(f)
+    if k in ("picture", "sound", "video"): return {"picture": "Pictures", "sound": "Audio", "video": "Videos"}[k]
+    return next((n for n, l in FOLDERS.items() if ext(f) in l), "Other")
+
+def plan(d):
+    """the files right in a folder and where each would go. Hidden ones, folders, links and downloads
+    still coming stay. Nothing for the home folder or a code project"""
+    if d.resolve() in (Path.home().resolve(), Path("/")) or any((d / x).exists() for x in (".git", "Cargo.toml", "package.json")): return []
+    try: l = sorted(d.iterdir())
+    except OSError: return []
+    return [(f, group(f)) for f in l if f.is_file() and not f.is_symlink() and not f.name.startswith(".") and ext(f) not in ("part", "crdownload", "download", "desktop")]
+
+def organize(job):
+    d = job.files[0]
+    moves = [(f, d / g / f.name) for f, g in plan(d) if not taken(d / g / f.name)]
+    if not moves: raise Failed("Nothing to move")
+    # (written down before anything moves: cut short, it can still all be put back)
+    j = journal()
+    j.setdefault(str(d), []).extend([str(a), str(b)] for a, b in moves)
+    keep(j)
+    bad = 0
+    for f, to in moves:
+        try: to.parent.mkdir(exist_ok=True); f.rename(to)
+        except OSError: bad += 1
+    if bad: raise Failed(f"{bad} of {len(moves)} files couldn't be moved")
+    return d
+
+def undo(job):
+    d, j, left = job.files[0], journal(), []
+    for a, b in reversed(j.pop(str(d), [])):
+        f, to = Path(a), Path(b)
+        if not to.exists(): continue  # (moved or deleted by hand since)
+        try:
+            if taken(f): raise FileExistsError
+            to.rename(f)
+        except OSError: left.append([a, b]); continue
+        try: to.parent.rmdir()  # (only an empty one goes)
+        except OSError: pass
+    if left: j[str(d)] = left
+    keep(j)
+    if left: raise Failed(f"{len(left)} files couldn't be put back: their names are taken")
+    return d
+
+# ── what's on the screen ──
+
+CSS = """
+window.edge { background: transparent; }
+window.strip { background: rgba(0, 0, 0, 0.01); min-width: 4px; min-height: 1px; }
+.panel { background: #121214; color: #ececf0; border-radius: 18px 0 0 18px; padding: 18px; animation: out 160ms ease-out; }
+.panel.window { border-radius: 0; }
+@keyframes out { from { opacity: 0; transform: translateX(40px); } }
+.panel .title { font-size: 18px; font-weight: 700; }
+.panel .dim { color: #a0a0aa; font-size: 12px; }
+.panel .card { background: #1f1f24; border-radius: 12px; padding: 10px 12px; }
+.panel .drop { padding: 34px 12px; border: 2px dashed #44444e; }
+.panel .drop.over { background: #2b3a5c; border-color: #8fb4ff; }
+.panel button { background: #26262c; color: #ececf0; border: none; box-shadow: none; border-radius: 12px; padding: 9px 12px; }
+.panel button:hover { background: #363640; }
+.panel button.main { background: #8fb4ff; color: #0d1a33; }
+.panel button.flat { background: transparent; padding: 6px; }
+.panel button image { color: #8fb4ff; } .panel button.main image { color: #0d1a33; }
+.panel progressbar progress { background: #8fb4ff; } .panel progressbar trough, .panel progressbar progress { min-height: 4px; border: none; }
+"""
+
+def label(s, *css, **kw):
+    l = Gtk.Label(label=s, xalign=0, ellipsize=3, css_classes=list(css), **kw)
+    l.set_tooltip_text(s)
+    return l
+
+def button(icon, name, press, *css):
+    b = Gtk.Button(css_classes=list(css), tooltip_text=name if "flat" in css else None)
+    box = Gtk.Box(spacing=10)
+    if icon: box.append(Gtk.Image(icon_name=icon + "-symbolic"))
+    if name and "flat" not in css: box.append(Gtk.Label(label=name, xalign=0, ellipsize=3))
+    b.set_child(box)
+    b.connect("clicked", lambda _: press())
+    return b
+
+def empty(box):
+    while c := box.get_first_child(): box.remove(c)
+
+def layer(w, level, *edges):
+    Layer.init_for_window(w)
+    Layer.set_namespace(w, "edge-files")
+    Layer.set_layer(w, level)
+    Layer.set_exclusive_zone(w, -1)  # (the screen's own edge, whatever panel is there)
+    for e in edges: Layer.set_anchor(w, e, True)
+
+class Row(Gtk.Box):
+    """a job: what it does, how far it is, its result"""
+    def __init__(self, app, job):
+        super().__init__(spacing=8, css_classes=["card"])
+        self.app, self.job, self.over = app, job, False
+        col = Gtk.Box(orientation=1, hexpand=True, spacing=3)
+        self.a, self.b, self.bar = label("", hexpand=True), label("", "dim"), Gtk.ProgressBar()
+        for w in self.a, self.b, self.bar: col.append(w)
+        self.append(col)
+        self.stop = button("window-close", "Stop", job.stop, "flat")
+        self.open = button("folder-open", "Open the folder", self.show_it, "flat")
+        self.append(self.stop); self.append(self.open)
+        job.changed = lambda: GLib.idle_add(self.update)
+        self.update()
+
+    def show_it(self):
+        p = self.job.out
+        Gio.AppInfo.launch_default_for_uri((p if p.is_dir() else p.parent).as_uri(), None)
+
+    def said(self):
+        j = self.job
+        if j.state == "waiting": return "Waiting", j.name
+        if j.state == "working": return j.doing, j.name if j.frac is None else f"{j.frac:.0%} · {j.name}"
+        if j.state == "failed": return j.error, j.name
+        if j.state == "stopped": return "Stopped", j.name
+        if j.work is organize: return "Folder organized", "Drop it again to undo"
+        if j.work is undo: return "Files are back", j.name
+        was = sum(size(f) for f in j.files if f.is_file())
+        return j.out.name, f"{human(was)} to {human(size(j.out))}" if was else human(size(j.out))
+
+    def update(self):
+        j = self.job
+        for l, s in zip((self.a, self.b), self.said()): l.set_label(s); l.set_tooltip_text(s)
+        busy = j.state in ("waiting", "working")
+        self.stop.set_visible(busy); self.open.set_visible(j.state == "done")
+        self.bar.set_visible(j.state == "working" and j.frac is not None)
+        self.bar.set_fraction(j.frac or 0)
+        if not busy and not self.over:
+            self.over = True
+            self.app.finished(self)
+
+class Zoom(Gtk.Widget):
+    """a picture, or the part of it that's zoomed in on"""
+    def __init__(self, tex, w, h):
+        super().__init__()
+        self.tex, self.w, self.h, self.z, self.x, self.y = tex, w, h, 1.0, 0.0, 0.0
+        self.set_size_request(w, h)
+    def at(self, by, px, py):
+        """`by` times nearer, what's under (px, py) staying there; never past the picture's edges"""
+        z = min(16.0, max(1.0, self.z * by))
+        to = lambda o, p, n: min(0.0, max(n * (1 - z), p - (p - o) / self.z * z))
+        self.x, self.y, self.z = to(self.x, px, self.w), to(self.y, py, self.h), z
+        self.queue_draw()
+    def do_snapshot(self, s):
+        s.push_clip(Graphene.Rect().init(0, 0, self.w, self.h))
+        s.append_texture(self.tex, Graphene.Rect().init(self.x, self.y, self.w * self.z, self.h * self.z))
+        s.pop()
+
+class Pin(Gtk.Window):
+    """a picture over the windows: drag to move, wheel to zoom, double-click to close. Its surface is
+    the whole screen (so the pointer's place never jumps while it moves), taking input on the picture only"""
+    def __init__(self, app, f, monitor):
+        super().__init__(application=app, css_classes=["edge"])
+        tex, g = Gdk.Texture.new_from_filename(str(f)), monitor.get_geometry()
+        k = min(1, g.width * 0.7 / tex.get_width(), g.height * 0.7 / tex.get_height())
+        w, h = max(1, round(tex.get_width() * k)), max(1, round(tex.get_height() * k))
+        self.pic, self.px, self.py, self.pointer = Zoom(tex, w, h), (g.width - w) // 2, (g.height - h) // 2, (0, 0)
+        self.fixed = Gtk.Fixed()
+        self.fixed.put(self.pic, self.px, self.py)
+        self.set_child(self.fixed)
+        layer(self, Layer.Layer.OVERLAY, *(getattr(Layer.Edge, e) for e in ("LEFT", "RIGHT", "TOP", "BOTTOM")))
+        Layer.set_monitor(self, monitor)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", lambda *_: setattr(self, "start", (self.px, self.py)))
+        drag.connect("drag-update", lambda _, dx, dy: self.move(self.start[0] + dx, self.start[1] + dy))
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda _, n, *a: n == 2 and self.destroy())
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", lambda _, x, y: setattr(self, "pointer", (x, y)))
+        motion.connect("enter", lambda _, x, y: setattr(self, "pointer", (x, y)))
+        wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+        wheel.connect("scroll", lambda _, dx, dy: self.pic.at(1.2 ** -dy, self.pointer[0] - self.px, self.pointer[1] - self.py) or True)
+        for c in drag, click, motion, wheel: self.fixed.add_controller(c)
+        self.connect("map", lambda _: self.get_surface().connect_after("layout", lambda *_: self.region()))
+        self.present()
+    def move(self, x, y):
+        self.px, self.py = int(x), int(y)
+        self.fixed.move(self.pic, x, y)
+        self.region()
+    def region(self):
+        import cairo
+        self.get_surface().set_input_region(cairo.Region(cairo.RectangleInt(self.px, self.py, self.pic.w, self.pic.h)))
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.qwerxd100.EdgeFiles")
+        self.files, self.page, self.secs, self.turn, self.strips, self.monitor = [], "main", 0, 0, [], None
+        self.jobs, self.panel, self.leaving = queue.Queue(), None, 0
+
+    def do_activate(self):
+        if self.panel: return self.show()  # (started again: the menu)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 600)
+        self.edge = bool(Layer and Layer.is_supported())
+        self.panel = Gtk.ApplicationWindow(application=self, title="Files", default_width=430, css_classes=["edge"])
+        box = Gtk.Box(orientation=1, spacing=12, css_classes=["panel"] if self.edge else ["panel", "window"], width_request=430)
+        self.top, self.rows = Gtk.Box(orientation=1, spacing=10), Gtk.Box(orientation=1, spacing=6)
+        for w in label("Files", "title"), self.top, self.rows: box.append(w)
+        self.panel.set_child(box)
+        self.takes_files(self.panel)
+        threading.Thread(target=self.worker, daemon=True).start()
+        self.render()
+        if not self.edge: return self.panel.present()  # (GNOME has no layer shell: an ordinary window)
+        layer(self.panel, Layer.Layer.OVERLAY, Layer.Edge.RIGHT)
+        Layer.set_keyboard_mode(self.panel, Layer.KeyboardMode.ON_DEMAND)
+        self.hold()
+        self.mouse = Gtk.EventControllerMotion()
+        self.mouse.connect("enter", lambda *_: self.stay())
+        self.mouse.connect("leave", lambda *_: self.leave())
+        self.panel.add_controller(self.mouse)
+        monitors = Gdk.Display.get_default().get_monitors()
+        monitors.connect("items-changed", lambda *_: self.put_strips(monitors))
+        self.put_strips(monitors)
+
+    def put_strips(self, monitors):
+        """the thin strip at each screen's right edge that brings the menu out"""
+        for s in self.strips: s.destroy()
+        self.strips = []
+        for m in list(monitors):
+            s = Gtk.Window(application=self, css_classes=["edge", "strip"], default_width=4, default_height=1)
+            layer(s, Layer.Layer.TOP, Layer.Edge.RIGHT, Layer.Edge.TOP, Layer.Edge.BOTTOM)
+            Layer.set_monitor(s, m)
+            mouse = Gtk.EventControllerMotion()
+            wait = [0]
+            def enter(*_, m=m, wait=wait):
+                def out(): wait[0] = 0; self.show(m)
+                wait[0] = GLib.timeout_add(200, out)
+            def leave(*_, wait=wait):
+                if wait[0]: GLib.source_remove(wait[0]); wait[0] = 0
+                self.leave()
+            mouse.connect("enter", enter); mouse.connect("leave", leave)
+            s.add_controller(mouse)
+            self.takes_files(s, m)
+            s.present()
+            self.strips.append(s)
+
+    def takes_files(self, w, monitor=None):
+        d = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        def over(on):
+            if not self.files: self.drop.add_css_class("over") if on else self.drop.remove_css_class("over")
+        def enter(*_):
+            if monitor: self.show(monitor)
+            self.stay(); over(True)
+            return Gdk.DragAction.COPY
+        def leave(*_): over(False); self.leave()
+        d.connect("enter", enter)
+        d.connect("leave", leave)
+        d.connect("drop", lambda _, l, *a: self.take([Path(p) for f in l.get_files() if (p := f.get_path())]))
+        w.add_controller(d)
+
+    def show(self, monitor=None):
+        if monitor and self.edge and not self.panel.get_visible(): self.monitor = monitor; Layer.set_monitor(self.panel, monitor)
+        self.panel.present()
+        self.stay()
+    def stay(self):
+        if self.leaving: GLib.source_remove(self.leaving); self.leaving = 0
+    def leave(self):
+        if not self.edge: return
+        self.stay()
+        def gone():
+            self.leaving = 0
+            if not self.mouse.contains_pointer(): self.panel.set_visible(False)
+        self.leaving = GLib.timeout_add(700, gone)
+
+    def take(self, files):
+        files = [f for f in dict.fromkeys(files) if f.exists()]
+        if not files: return False
+        self.files, self.page, self.secs, self.turn = files, "main", 0, self.turn + 1
+        if len(files) == 1 and kind(files[0]) in ("video", "sound"):
+            def look(f=files[0], turn=self.turn):
+                s = int(length(f))
+                GLib.idle_add(lambda: turn == self.turn and (setattr(self, "secs", s), self.render()) and None)
+            threading.Thread(target=look, daemon=True).start()
+        self.render()
+        return True
+
+    def paste(self):
+        try: s = subprocess.run(["wl-paste", "-n", "-t", "text/uri-list"], capture_output=True, text=True, timeout=3).stdout
+        except (OSError, subprocess.TimeoutExpired): return
+        self.take([Path(p) for u in s.split() if (p := Gio.File.new_for_uri(u).get_path())])
+
+    # what can be done
+
+    def do_job(self, doing, work, together=False):
+        for files in [self.files] if together else [[f] for f in self.files]:
+            job = Job(files, doing, work)
+            self.rows.prepend(Row(self, job))
+            self.jobs.put(job)
+        if work in (organize, undo): self.files = []
+        self.go("main")
+    def worker(self):
+        while True: self.jobs.get().go()
+    def finished(self, row):
+        if not self.panel.get_visible() and row.job.state != "stopped":
+            n = Gio.Notification.new(row.said()[0])
+            n.set_body(row.said()[1])
+            self.send_notification(None, n)
+        old = [r for r in self.rows if r.over]
+        for r in old[4:]: self.rows.remove(r)
+    def go(self, page): self.page = page; self.render()
+    def let_go(self): self.files = []; self.turn += 1; self.go("main")
+    def pin(self):
+        for f in self.files:
+            try: Pin(self, f, self.monitor or Gdk.Display.get_default().get_monitors()[0])
+            except GLib.Error as e: print(f"{f}: {e.message}", file=sys.stderr)
+
+    def actions(self):
+        kinds, one, job = {kind(f) for f in self.files}, len(self.files) == 1, self.do_job
+        k = kinds.pop() if len(kinds) == 1 else None
+        gif = any(ext(f) == "gif" for f in self.files)
+        a = []
+        if k in ("picture", "video", "sound", "pdf"): a.append(("view-restore", "Compress", lambda: job("Compressing", compress)))
+        if k in ("picture", "video", "sound"):
+            if not gif: a.append(("mail-send", "Make it fit", lambda: self.go("fit")))
+            a.append(("view-refresh", "Convert", lambda: self.go("convert")))
+        if k == "picture":
+            if not gif: a.append(("edit-clear", "Remove background", lambda: job("Removing background", cutout)))
+            if not gif: a.append(("edit-find", "Get the text", lambda: job("Reading text", text)))
+            if self.edge: a.append(("view-pin", "Pin on screen", self.pin))
+            a.append(("x-office-document", "To PDF", lambda: job("Making a PDF", pdf, True)))
+        if k in ("video", "sound") and one and self.secs > 1: a.append(("edit-cut", "Trim", lambda: self.go("trim")))
+        if k == "video":
+            a.append(("audio-x-generic", "Get the sound", lambda: job("Getting the sound", convert("mp3"))))
+            a.append(("audio-volume-muted", "Remove sound", lambda: job("Removing sound", mute)))
+        if k == "pdf":
+            a.append(("edit-find", "Get the text", lambda: job("Reading text", text)))
+            if not one: a.append(("list-add", "Join into one", lambda: job("Joining", pdf, True)))
+        if k == "dir" and one:
+            if plan(self.files[0]): a.append(("folder", "Organize", lambda: self.go("organize")))
+            if str(self.files[0]) in journal(): a.append(("edit-undo", "Undo organizing", lambda: job("Putting files back", undo)))
+        a.append(("package-x-generic", "Pack into ZIP", lambda: job("Packing files", pack, True)))
+        return a
+
+    def grid(self, l, cols=2):
+        g = Gtk.Grid(column_homogeneous=True, column_spacing=8, row_spacing=8)
+        for i, (icon, name, press) in enumerate(l): g.attach(button(icon, name, press), i % cols, i // cols, 1, 1)
+        self.top.append(g)
+
+    def render(self):
+        empty(self.top)
+        if not self.files:
+            self.drop = Gtk.Box(orientation=1, spacing=14, css_classes=["card", "drop"])
+            self.drop.append(Gtk.Label(label="Drop files or a folder here"))
+            if shutil.which("wl-paste"): self.drop.append(button("edit-paste", "Paste copied files", self.paste))
+            return self.top.append(self.drop)
+        f, one = self.files[0], len(self.files) == 1
+        head, col = Gtk.Box(spacing=8, css_classes=["card"]), Gtk.Box(orientation=1, hexpand=True)
+        col.append(label(f.name if one else f"{len(self.files)} files"))
+        col.append(label("Folder" if one and f.is_dir() else human(sum(size(x) for x in self.files if x.is_file())), "dim"))
+        head.append(col); head.append(button("window-close", "Let go", self.let_go, "flat"))
+        self.top.append(head)
+        if self.page == "main": return self.grid(self.actions())
+        bar = Gtk.Box(spacing=8)
+        bar.append(button("go-previous", "Back", lambda: self.go("main"), "flat"))
+        bar.append(label({"fit": "Make it fit", "convert": "Convert to", "trim": "Trim", "organize": "Organize"}[self.page]))
+        self.top.append(bar)
+        if self.page == "fit":
+            self.grid([(None, f"Discord · {DISCORD} MB", lambda: self.do_job("Preparing for Discord", fit(DISCORD))), (None, f"Email · {EMAIL} MB", lambda: self.do_job("Preparing for email", fit(EMAIL)))])
+        elif self.page == "convert":
+            self.grid([(None, x.upper(), lambda x=x: self.do_job("Converting", convert(x))) for x in FORMATS[kind(f)] if one and x != ext(f) or not one], 4)
+        elif self.page == "trim":
+            scales = []
+            for name, at in ("Start", 0), ("End", self.secs):
+                row = Gtk.Box(spacing=8)
+                s = Gtk.Scale.new_with_range(0, 0, self.secs, 1)
+                s.set_value(at); s.set_hexpand(True); s.set_draw_value(True); s.set_value_pos(1)
+                s.set_format_value_func(lambda _, v: clock(v))
+                row.append(Gtk.Label(label=name, width_chars=5, xalign=0)); row.append(s)
+                self.top.append(row); scales.append(s)
+            def keep_it():
+                a, b = (int(s.get_value()) for s in scales)
+                if a < b: self.do_job("Trimming", cut(a, b))
+            self.top.append(button("edit-cut", "Keep this piece", keep_it, "main"))
+        elif self.page == "organize":
+            n = Counter(g for _, g in plan(f))
+            self.top.append(label("Nothing is deleted, and you can undo it", "dim"))
+            for g, c in sorted(n.items()): self.top.append(label(f"{g}: {c}"))
+            self.top.append(button("folder", "Organize", lambda: self.do_job("Organizing", organize), "main"))
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    sys.exit(App().run([]))
