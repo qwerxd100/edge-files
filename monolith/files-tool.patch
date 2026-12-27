@@ -12,7 +12,7 @@ index feb57fe..02b88e7 100644
      let Ok(mut c) = Command::new("wl-copy").args(["-t", kind]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
      let put = c.stdin.take().is_some_and(|mut i| i.write_all(t.as_bytes()).is_ok());
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 0d9fe99..1a5bb1a 100644
+index 0d9fe99..b7a77c1 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
 @@ -172,6 +172,8 @@ mod thrown;
@@ -41,15 +41,14 @@ index 0d9fe99..1a5bb1a 100644
          }
      }).expect("convert source");
      // (the launcher's file search done on its thread: the list again, if that's still what's typed (#472))
-@@ -3438,6 +3441,15 @@ fn main() {
+@@ -3438,6 +3441,14 @@ fn main() {
              match to {
                  DropTo::AppImages => { let files = appimages::dropped(&uris); app.add_appimages(files); app.drop_end(n, true); }
                  DropTo::Convert(item) => { app.convert_dropped(&item, &uris); app.drop_end(n, true); }
 +                DropTo::Files => {
 +                    let ok = if let Some(what) = quicksearch::wanted(&uris) {
-+                        let out = app.quick.iter().find(|q| q.bar.is_some()).map(|q| q.name.clone()).unwrap_or_default();
-+                        let ik = quicktools::ink(&app.painter);
-+                        quicksearch::open(&out, [ik.container, ik.control, ik.text, ik.accent], what);
++                        let (out, colours) = app.search_place();
++                        quicksearch::open(&out, colours, what);
 +                        true
 +                    } else { quickfiles::take(&uris) };
 +                    app.drop_end(n, ok);
@@ -57,7 +56,7 @@ index 0d9fe99..1a5bb1a 100644
                  to => {
                      let done = done_tx.clone();
                      std::thread::spawn(move || { let (ok, bad) = drop_files(to, &uris, copy); drop_problems(&bad); let _ = done.send((n, ok)); });
-@@ -11710,7 +11722,7 @@ impl App {
+@@ -11710,7 +11721,7 @@ impl App {
          layer.commit();
          let mut shown = img.clone();
          for px in shown.data_mut().chunks_exact_mut(4) { px.swap(0, 2); }
@@ -66,7 +65,7 @@ index 0d9fe99..1a5bb1a 100644
      }
  
      /// a picture file pinned, its own size, centred on the focused screen
-@@ -12065,7 +12077,7 @@ impl App {
+@@ -12065,7 +12076,7 @@ impl App {
          if pw.pool.is_none() { pw.pool = SlotPool::new((w * h * 4) as usize * 2, &self.shm).ok(); }
          let Some(pool) = &mut pw.pool else { return };
          let Ok((buffer, canvas)) = pool.buffer_exact(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
@@ -75,7 +74,7 @@ index 0d9fe99..1a5bb1a 100644
          let s = pw.layer.wl_surface();
          s.set_buffer_scale(pw.scale);
          s.damage_buffer(0, 0, w, h);
-@@ -12088,6 +12100,7 @@ impl App {
+@@ -12088,6 +12099,7 @@ impl App {
              PointerEventKind::Press { button: 0x110, .. } => {
                  match hit {
                      Some(pin::Hit::Close) => { self.pins.remove(i); return; }
@@ -83,7 +82,7 @@ index 0d9fe99..1a5bb1a 100644
                      Some(pin::Hit::Copy) => { if let Ok(png) = pw.img.encode_png() { std::thread::spawn(move || { if let Ok(mut c) = std::process::Command::new("wl-copy").args(["--type", "image/png"]).stdin(std::process::Stdio::piped()).spawn() { use std::io::Write; if let Some(si) = c.stdin.as_mut() { let _ = si.write_all(&png); } drop(c.stdin.take()); let _ = c.wait(); } }); } return; }
                      Some(pin::Hit::Edit) => {
                          let f = crate::secure::runtime_dir().join(format!("monolith-pin-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
-@@ -12116,7 +12129,7 @@ impl App {
+@@ -12116,7 +12128,7 @@ impl App {
              PointerEventKind::Axis { vertical, .. } => {
                  let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
                  if d == 0.0 { return; }
@@ -92,7 +91,7 @@ index 0d9fe99..1a5bb1a 100644
              }
              _ => return,
          }
-@@ -19128,6 +19141,8 @@ impl App {
+@@ -19128,6 +19140,8 @@ impl App {
                      sk.save_view();
                  }
              }
@@ -101,7 +100,7 @@ index 0d9fe99..1a5bb1a 100644
              Pad | Size => {}
          }
          self.draw_quick(qi);
-@@ -19204,6 +19219,7 @@ impl App {
+@@ -19204,6 +19218,7 @@ impl App {
          let k_open = b.open.now();
          if std::env::var_os("MONOLITH_BAR_DEBUG").is_some() { eprintln!("quick draw: out {k_out:.3} open {k_open:.3} in_frame {} size {:?}", self.in_frame, b.size); }
          // gone into the edge: let go of
@@ -109,7 +108,7 @@ index 0d9fe99..1a5bb1a 100644
          if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; return; }
          let vertical = b.edge == "left" || b.edge == "right";
          let (sw, sh) = (b.size.0 as f32, b.size.1 as f32);
-@@ -19314,7 +19330,7 @@ impl App {
+@@ -19314,7 +19329,7 @@ impl App {
                  let shift = |cb: (f32, f32, f32, f32), d: f32| if vertical { (cb.0, cb.1 + d, cb.2, cb.3) } else { (cb.0 + d, cb.1, cb.2, cb.3) };
                  let d = quicktools::Data { timer: self.timer, notes: &self.quick_notes, stats: &self.stats };
                  let mut draw_tool = |painter: &mut draw::Painter, pm: &mut tiny_skia::PixmapMut, t: &str, cb: (f32, f32, f32, f32), alpha: f32, hover: Option<&quicktools::Hit>| -> Vec<(f32, f32, f32, f32, quicktools::Hit)> {
@@ -118,7 +117,7 @@ index 0d9fe99..1a5bb1a 100644
                          quicktools::paint(painter, pm, sc as f32, t, (cb.0 + 4.0, cb.1 + 4.0, cb.2 - 8.0, cb.3 - 8.0), &self.quick_tools, &d, hover, alpha)
                      } else { quick::paint_placeholder(painter, pm, sc as f32, cb, t, alpha); Vec::new() }
                  };
-@@ -22666,12 +22682,12 @@ use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_dat
+@@ -22666,12 +22681,12 @@ use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_dat
  
  /// where dropped files go (Convert: a Convert widget, by its id; it takes links too)
  #[derive(Clone, Debug, PartialEq)]
@@ -133,7 +132,7 @@ index 0d9fe99..1a5bb1a 100644
      want.iter().copied().find(|m| offered.iter().any(|t| t == m))
  }
  
-@@ -22689,7 +22705,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
+@@ -22689,7 +22704,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
          DropTo::Trash if copy => (false, vec!["Only a move goes to the Trash".into()]),
          DropTo::Trash => if deskicons::to_trash(&files) { (true, Vec::new()) } else { (false, vec!["The Trash didn't take them".into()]) },
          DropTo::Into(dir) => { let bad = put_into(&files, &dir, copy); (bad.is_empty(), bad) }
@@ -142,7 +141,7 @@ index 0d9fe99..1a5bb1a 100644
      }
  }
  
-@@ -22789,6 +22805,7 @@ impl App {
+@@ -22789,6 +22804,7 @@ impl App {
      /// where files held over a surface would go
      fn drop_target(&self, surface: &wl_surface::WlSurface) -> Option<DropTo> {
          if self.appimg_win.as_ref().is_some_and(|w| w.p.layer.wl_surface() == surface && w.p.closing.is_none()) { return Some(DropTo::AppImages); }
@@ -150,7 +149,7 @@ index 0d9fe99..1a5bb1a 100644
          // (the Convert and Download menus)
          if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
          // (a Convert widget: each widget is its own surface)
-@@ -22796,6 +22813,31 @@ impl App {
+@@ -22796,6 +22812,36 @@ impl App {
          self.icon_drop_into(surface).map(|(_, to)| to)
      }
  
@@ -171,6 +170,11 @@ index 0d9fe99..1a5bb1a 100644
 +        if let Some(b) = &mut self.quick[qi].bar { b.tool = tool; b.expanded = true; }
 +        self.draw_quick(qi);
 +    }
++    /// where the mini browser goes, and its colours
++    fn search_place(&self) -> (String, [tiny_skia::Color; 4]) {
++        let ik = quicktools::ink(&self.painter);
++        (self.quick.iter().find(|q| q.bar.is_some()).map(|q| q.name.clone()).unwrap_or_default(), [ik.container, ik.control, ik.text, ik.accent])
++    }
 +    fn quick_drag_gone(&mut self) {
 +        quickfiles::hover(false, false);
 +        for qi in 0..self.quick.len() {
@@ -182,7 +186,7 @@ index 0d9fe99..1a5bb1a 100644
      /// files or links dropped on a Convert widget: made into the format it has picked
      fn convert_dropped(&mut self, item: &str, text: &str) {
          if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
-@@ -22808,10 +22850,17 @@ impl App {
+@@ -22808,10 +22854,22 @@ impl App {
  }
  
  impl DataDeviceHandler for App {
@@ -197,11 +201,16 @@ index 0d9fe99..1a5bb1a 100644
 +                offer.accept_mime_type(offer.serial, mime.map(String::from));
 +                offer.set_actions(DndAction::Copy, DndAction::Copy);
 +                quickfiles::hover(true, mime != Some("text/uri-list"));
++                // (a link dragged from a page comes as a list too, with the page's own kinds beside it)
++                if mime != Some("text/uri-list") || offer.with_mime_types(|m| m.iter().any(|m| m == "text/html" || m == "text/x-moz-url")) {
++                    let (out, colours) = self.search_place();
++                    quicksearch::ready(&out, colours);
++                }
 +            }
              // (copied, never moved: the originals stay where they are)
              Some(DropTo::Convert(item)) => {
                  let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
-@@ -22843,6 +22892,7 @@ impl DataDeviceHandler for App {
+@@ -22843,6 +22901,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -209,7 +218,7 @@ index 0d9fe99..1a5bb1a 100644
      }
      fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, x: f64, y: f64) {
          // (a file or a link held over the bar's Convert or Download: its menu opens, to drop it there.
-@@ -22860,6 +22910,7 @@ impl DataDeviceHandler for App {
+@@ -22860,6 +22919,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -217,7 +226,7 @@ index 0d9fe99..1a5bb1a 100644
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let Some(to) = self.drop_target(&offer.surface) else { return };
          let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
-@@ -22920,7 +22971,7 @@ impl DataOfferHandler for App {
+@@ -22920,7 +22980,7 @@ impl DataOfferHandler for App {
      fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, offer: &mut DragOffer, _: DndAction) {
          match self.drop_target(&offer.surface) {
              Some(DropTo::AppImages) => offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy),
@@ -1140,13 +1149,14 @@ index 0000000..e87a876
 +}
 diff --git a/monolith/native/bar/src/quicksearch.py b/monolith/native/bar/src/quicksearch.py
 new file mode 100644
-index 0000000..fae3c90
+index 0000000..1b9f765
 --- /dev/null
 +++ b/monolith/native/bar/src/quicksearch.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,191 @@
 +# Quick access's mini browser: what was dragged to the edge, searched for in a small window there
-+# (arguments: SCREEN BACKGROUND BOX TEXT ACCENT QUERY)
-+import ctypes, json, re, subprocess, sys
++# (arguments: SCREEN BACKGROUND BOX TEXT ACCENT. What to look for comes on stdin, up to its end: started while
++# something is still dragged, it's ready by the time it's let go. Nothing came: it ends, never seen)
++import ctypes, json, re, subprocess, sys, threading
 +from pathlib import Path
 +from urllib.parse import quote_plus
 +try: ctypes.CDLL("libgtk4-layer-shell.so.0")  # (before GTK loads libwayland)
@@ -1160,6 +1170,8 @@ index 0000000..fae3c90
 +try:
 +    gi.require_version("Gtk4LayerShell", "1.0")
 +    from gi.repository import Gtk4LayerShell as Layer
++    import cairo
++    gi.require_foreign("cairo", "Region")
 +except (ValueError, ImportError): Layer = None
 +
 +GOOGLE = "https://www.google.com/search?q={searchTerms}"
@@ -1201,15 +1213,19 @@ index 0000000..fae3c90
 +        self.win = None
 +
 +    def do_command_line(self, line):  # (one open already: it searches for the new one)
-+        screen, bg, box, text, accent, q = line.get_arguments()[1:7]
-+        if not self.win: self.build(screen, bg, box, text, accent)
-+        self.go(q)
-+        self.win.present()
++        *look, q = line.get_arguments()[1:7]
++        if not self.win: self.build(*look)
++        if q: self.go(q); self.win.present()
++        else: threading.Thread(target=lambda: GLib.idle_add(self.came, sys.stdin.read()), daemon=True).start()
 +        return 0
++
++    def came(self, q):
++        if q.strip(): self.go(q); self.win.present()
++        elif not self.win.get_visible(): self.quit()
 +
 +    def go(self, q):
 +        self.entry.set_text(" ".join(q.split())[:300])
-+        self.view.load_uri(address(q, engine(), self.dark))
++        self.view.load_uri(address(q, self.engine, self.dark))
 +        self.view.grab_focus()
 +
 +    def build(self, screen, bg, box, text, accent):
@@ -1230,19 +1246,22 @@ index 0000000..fae3c90
 +            .card button:disabled {{ opacity: 0.35; }}
 +            .card progressbar trough, .card progressbar progress {{ min-height: 2px; border: none; background: transparent; }}
 +            .card progressbar progress {{ background: {accent}; }}
++            .grip {{ background: alpha({text}, 0.3); border-radius: 2px; min-width: 40px; min-height: 4px; }}
 +            .page {{ border-radius: 12px; }}""")
 +        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 700)
 +        monitors = list(Gdk.Display.get_default().get_monitors())
 +        monitor = next((m for m in monitors if m.get_connector() == screen), monitors[0])
 +        room = monitor.get_geometry()
-+        w = self.win = Gtk.ApplicationWindow(application=self, title="Search", default_width=min(480, room.width - 24), default_height=min(780, room.height - 120))
-+        if Layer and Layer.is_supported():  # (GNOME has none: an ordinary window)
++        cw, ch = min(480, room.width - 24), min(780, room.height - 120)
++        w = self.win = Gtk.ApplicationWindow(application=self, title="Search", default_width=cw, default_height=ch)
++        over = Layer and Layer.is_supported()  # (GNOME has none: an ordinary window)
++        if over:  # (the whole screen, taking input on the card only: the pointer's place never jumps while it's moved)
 +            Layer.init_for_window(w)
 +            Layer.set_namespace(w, "monolith-quick-search")
 +            Layer.set_layer(w, Layer.Layer.OVERLAY)
 +            Layer.set_monitor(w, monitor)
-+            Layer.set_anchor(w, Layer.Edge.RIGHT, True)
-+            Layer.set_margin(w, Layer.Edge.RIGHT, 12)  # (the edge stays free for the next drag)
++            for e in "LEFT", "RIGHT", "TOP", "BOTTOM": Layer.set_anchor(w, getattr(Layer.Edge, e), True)
++            Layer.set_exclusive_zone(w, -1)
 +            Layer.set_keyboard_mode(w, Layer.KeyboardMode.ON_DEMAND)
 +
 +        session = WebKit.NetworkSession.new_ephemeral()  # (nothing kept once it's closed)
@@ -1257,6 +1276,7 @@ index 0000000..fae3c90
 +
 +        def button(icon, tip, press):
 +            b = Gtk.Button(icon_name=icon + "-symbolic", tooltip_text=tip)
++            b.set_cursor_from_name("default")
 +            b.connect("clicked", lambda _: press())
 +            return b
 +        self.entry = Gtk.Entry(hexpand=True)
@@ -1272,11 +1292,47 @@ index 0000000..fae3c90
 +        v.connect("notify::estimated-load-progress", lambda *_: bar.set_fraction(v.get_estimated_load_progress() % 1))
 +        v.connect("load-changed", lambda *_: back.set_sensitive(v.can_go_back()))
 +        card = Gtk.Box(orientation=1, spacing=6, css_classes=["card"])
-+        for x in head, bar, v: card.append(x)
-+        w.set_child(card)
++        top = Gtk.Box(orientation=1, spacing=8)
++        for x in Gtk.Box(halign=Gtk.Align.CENTER, css_classes=["grip"]), head: top.append(x)
++        top.set_cursor_from_name("grab")
++        for x in top if over else Gtk.WindowHandle(child=top), bar, v: card.append(x)
++        if over: self.movable(card, v, cw, ch, room)
++        else: w.set_child(card)
 +        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
 +        keys.connect("key-pressed", lambda _, k, *a: k == Gdk.KEY_Escape and (w.close() or True))
 +        w.add_controller(keys)
++        # (what takes long, done before it's asked for: the engine's name, the window's surface, the page's process)
++        self.engine = engine()
++        session.prefetch_dns(self.engine.split("/")[2])
++        w.realize()
++        v.evaluate_javascript("0", -1, None, None, None, None)
++
++    def movable(self, card, page, cw, ch, room):
++        """the card on the whole screen's surface, moved by its top"""
++        fixed, at = Gtk.Fixed(), [room.width - cw - 12, (room.height - ch) // 2]  # (the edge stays free for the next drag)
++        card.set_size_request(cw, ch)
++        inner, card = card, Gtk.Box()  # (a widget's own size leaves its padding out)
++        card.append(inner)
++        fixed.put(card, *at)
++        self.win.set_child(fixed)
++        def region(*_): self.win.get_surface().set_input_region(cairo.Region(cairo.RectangleInt(*at, card.get_width(), card.get_height())))
++        def begin(g, x, y):
++            if at[0] <= x < at[0] + card.get_width() and at[1] <= y < at[1] + page.compute_bounds(card)[1].get_y(): self.start = tuple(at)
++            else: g.set_state(Gtk.EventSequenceState.DENIED)
++        def move(_, dx, dy):
++            for i, d, most in (0, dx, room.width - card.get_width()), (1, dy, room.height - card.get_height()): at[i] = int(max(0, min(self.start[i] + d, most)))
++            fixed.move(card, *at)
++            region()
++        drag = Gtk.GestureDrag()
++        drag.connect("drag-begin", begin)
++        drag.connect("drag-update", move)
++        fixed.add_controller(drag)
++        self.win.connect("map", lambda w: w.get_surface().connect_after("layout", region))
++
++def taken():
++    """a window is open already"""
++    try: return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", ("monolith.QuickSearch",)), None, 0, 1000, None).unpack()[0]
++    except GLib.Error: return False
 +
 +if sys.argv[1:] == ["test"]:
 +    assert address(" a  b&c\n", "https://duckduckgo.com/?q={searchTerms}", True) == "https://duckduckgo.com/?q=a+b%26c&kae=d"
@@ -1284,18 +1340,22 @@ index 0000000..fae3c90
 +    assert address("http://x.y/z", GOOGLE, True) == "http://x.y/z"
 +    assert [is_dark(s, b) for s, b in ((1, "#ffffff"), (2, "#000000"), (0, "#15181c"), (0, "#f4f4f4"))] == [True, False, True, False]
 +    print(engine())
-+elif not WebKit: Gio.AppInfo.launch_default_for_uri(address(sys.argv[6], engine(), False), None)
-+elif __name__ == "__main__": App().run(["quick-search", *sys.argv[1:]])
++elif __name__ == "__main__":
++    q = "" if WebKit and not taken() else sys.stdin.read()
++    if WebKit and (q.strip() or not taken()): App().run(["quick-search", *sys.argv[1:6], q])
++    elif q.strip(): Gio.AppInfo.launch_default_for_uri(address(q, engine(), False), None)
 diff --git a/monolith/native/bar/src/quicksearch.rs b/monolith/native/bar/src/quicksearch.rs
 new file mode 100644
-index 0000000..b6bed7c
+index 0000000..bd92aaa
 --- /dev/null
 +++ b/monolith/native/bar/src/quicksearch.rs
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,70 @@
 +//! Quick access's mini browser: text dragged to the edge is searched for in a small window there.
 +//! A web page needs a web engine, so it's a program of its own (quicksearch.py, WebKitGTK).
 +
-+use std::process::Command;
++use std::io::Write;
++use std::process::{Child, Command, Stdio};
++use std::sync::Mutex;
 +
 +use tiny_skia::Color;
 +
@@ -1311,13 +1371,38 @@ index 0000000..b6bed7c
 +// (the painter's colours are in the buffers' order: blue first)
 +fn hex(c: Color) -> String { let c = c.to_color_u8(); format!("#{:02x}{:02x}{:02x}", c.blue(), c.green(), c.red()) }
 +
++// (started while text is still over the menu, on this screen: it only has to be told what to look for)
++static READY: Mutex<Option<(String, Child)>> = Mutex::new(None);
++
++fn start(output: &str, colours: [Color; 4]) -> std::io::Result<Child> {
++    Command::new("python3").args(["-c", include_str!("quicksearch.py"), output]).args(colours.map(hex))
++        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
++}
++
++/// told nothing: it ends (its stdin closes)
++fn unused(c: Option<(String, Child)>) { if let Some((_, c)) = c { std::thread::spawn(move || c.wait_with_output()); } }
++
++/// text is over the menu on `output`: the window is made ready, unseen. Let go of elsewhere, it ends in half a minute
++pub fn ready(output: &str, colours: [Color; 4]) {
++    let mut r = READY.lock().unwrap_or_else(|e| e.into_inner());
++    if r.as_mut().is_some_and(|(o, c)| o == output && matches!(c.try_wait(), Ok(None))) { return; }
++    unused(r.take());
++    let Ok(c) = start(output, colours) else { return };
++    let id = c.id();
++    *r = Some((output.to_string(), c));
++    std::thread::spawn(move || {
++        std::thread::sleep(std::time::Duration::from_secs(30));
++        unused(READY.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, c)| c.id() == id));
++    });
++}
++
 +/// the window on `output`, looking for `what`; one open already takes it
 +pub fn open(output: &str, colours: [Color; 4], what: &str) {
 +    let what: String = what.chars().filter(|c| *c != '\0').take(2000).collect();
-+    let mut c = Command::new("python3");
-+    c.args(["-c", include_str!("quicksearch.py"), output]).args(colours.map(hex)).arg(what);
++    let c = READY.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(o, c)| o == output && matches!(c.try_wait(), Ok(None)));
++    let c = c.map_or_else(|| start(output, colours), |(_, c)| Ok(c));
 +    std::thread::spawn(move || {
-+        let out = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).output();
++        let out = c.and_then(|mut c| { if let Some(mut i) = c.stdin.take() { i.write_all(what.as_bytes())?; } c.wait_with_output() });
 +        let why = match out { Ok(o) if o.status.success() => return, Ok(o) => String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or_default().to_string(), Err(e) => e.to_string() };
 +        eprintln!("quick search: {why}");
 +        crate::reap::bg(Command::new("notify-send").args(["-a", "Monolith", "--", "The mini browser didn't open", "It needs Python with PyGObject, GTK 4.12 and WebKitGTK 6.0"]).spawn());

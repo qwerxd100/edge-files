@@ -1,6 +1,7 @@
 # Quick access's mini browser: what was dragged to the edge, searched for in a small window there
-# (arguments: SCREEN BACKGROUND BOX TEXT ACCENT QUERY)
-import ctypes, json, re, subprocess, sys
+# (arguments: SCREEN BACKGROUND BOX TEXT ACCENT. What to look for comes on stdin, up to its end: started while
+# something is still dragged, it's ready by the time it's let go. Nothing came: it ends, never seen)
+import ctypes, json, re, subprocess, sys, threading
 from pathlib import Path
 from urllib.parse import quote_plus
 try: ctypes.CDLL("libgtk4-layer-shell.so.0")  # (before GTK loads libwayland)
@@ -14,6 +15,8 @@ except (ValueError, ImportError): WebKit = None  # (no web engine: your browser 
 try:
     gi.require_version("Gtk4LayerShell", "1.0")
     from gi.repository import Gtk4LayerShell as Layer
+    import cairo
+    gi.require_foreign("cairo", "Region")
 except (ValueError, ImportError): Layer = None
 
 GOOGLE = "https://www.google.com/search?q={searchTerms}"
@@ -55,15 +58,19 @@ class App(Gtk.Application if WebKit else object):
         self.win = None
 
     def do_command_line(self, line):  # (one open already: it searches for the new one)
-        screen, bg, box, text, accent, q = line.get_arguments()[1:7]
-        if not self.win: self.build(screen, bg, box, text, accent)
-        self.go(q)
-        self.win.present()
+        *look, q = line.get_arguments()[1:7]
+        if not self.win: self.build(*look)
+        if q: self.go(q); self.win.present()
+        else: threading.Thread(target=lambda: GLib.idle_add(self.came, sys.stdin.read()), daemon=True).start()
         return 0
+
+    def came(self, q):
+        if q.strip(): self.go(q); self.win.present()
+        elif not self.win.get_visible(): self.quit()
 
     def go(self, q):
         self.entry.set_text(" ".join(q.split())[:300])
-        self.view.load_uri(address(q, engine(), self.dark))
+        self.view.load_uri(address(q, self.engine, self.dark))
         self.view.grab_focus()
 
     def build(self, screen, bg, box, text, accent):
@@ -84,19 +91,22 @@ class App(Gtk.Application if WebKit else object):
             .card button:disabled {{ opacity: 0.35; }}
             .card progressbar trough, .card progressbar progress {{ min-height: 2px; border: none; background: transparent; }}
             .card progressbar progress {{ background: {accent}; }}
+            .grip {{ background: alpha({text}, 0.3); border-radius: 2px; min-width: 40px; min-height: 4px; }}
             .page {{ border-radius: 12px; }}""")
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 700)
         monitors = list(Gdk.Display.get_default().get_monitors())
         monitor = next((m for m in monitors if m.get_connector() == screen), monitors[0])
         room = monitor.get_geometry()
-        w = self.win = Gtk.ApplicationWindow(application=self, title="Search", default_width=min(480, room.width - 24), default_height=min(780, room.height - 120))
-        if Layer and Layer.is_supported():  # (GNOME has none: an ordinary window)
+        cw, ch = min(480, room.width - 24), min(780, room.height - 120)
+        w = self.win = Gtk.ApplicationWindow(application=self, title="Search", default_width=cw, default_height=ch)
+        over = Layer and Layer.is_supported()  # (GNOME has none: an ordinary window)
+        if over:  # (the whole screen, taking input on the card only: the pointer's place never jumps while it's moved)
             Layer.init_for_window(w)
             Layer.set_namespace(w, "monolith-quick-search")
             Layer.set_layer(w, Layer.Layer.OVERLAY)
             Layer.set_monitor(w, monitor)
-            Layer.set_anchor(w, Layer.Edge.RIGHT, True)
-            Layer.set_margin(w, Layer.Edge.RIGHT, 12)  # (the edge stays free for the next drag)
+            for e in "LEFT", "RIGHT", "TOP", "BOTTOM": Layer.set_anchor(w, getattr(Layer.Edge, e), True)
+            Layer.set_exclusive_zone(w, -1)
             Layer.set_keyboard_mode(w, Layer.KeyboardMode.ON_DEMAND)
 
         session = WebKit.NetworkSession.new_ephemeral()  # (nothing kept once it's closed)
@@ -111,6 +121,7 @@ class App(Gtk.Application if WebKit else object):
 
         def button(icon, tip, press):
             b = Gtk.Button(icon_name=icon + "-symbolic", tooltip_text=tip)
+            b.set_cursor_from_name("default")
             b.connect("clicked", lambda _: press())
             return b
         self.entry = Gtk.Entry(hexpand=True)
@@ -126,11 +137,47 @@ class App(Gtk.Application if WebKit else object):
         v.connect("notify::estimated-load-progress", lambda *_: bar.set_fraction(v.get_estimated_load_progress() % 1))
         v.connect("load-changed", lambda *_: back.set_sensitive(v.can_go_back()))
         card = Gtk.Box(orientation=1, spacing=6, css_classes=["card"])
-        for x in head, bar, v: card.append(x)
-        w.set_child(card)
+        top = Gtk.Box(orientation=1, spacing=8)
+        for x in Gtk.Box(halign=Gtk.Align.CENTER, css_classes=["grip"]), head: top.append(x)
+        top.set_cursor_from_name("grab")
+        for x in top if over else Gtk.WindowHandle(child=top), bar, v: card.append(x)
+        if over: self.movable(card, v, cw, ch, room)
+        else: w.set_child(card)
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", lambda _, k, *a: k == Gdk.KEY_Escape and (w.close() or True))
         w.add_controller(keys)
+        # (what takes long, done before it's asked for: the engine's name, the window's surface, the page's process)
+        self.engine = engine()
+        session.prefetch_dns(self.engine.split("/")[2])
+        w.realize()
+        v.evaluate_javascript("0", -1, None, None, None, None)
+
+    def movable(self, card, page, cw, ch, room):
+        """the card on the whole screen's surface, moved by its top"""
+        fixed, at = Gtk.Fixed(), [room.width - cw - 12, (room.height - ch) // 2]  # (the edge stays free for the next drag)
+        card.set_size_request(cw, ch)
+        inner, card = card, Gtk.Box()  # (a widget's own size leaves its padding out)
+        card.append(inner)
+        fixed.put(card, *at)
+        self.win.set_child(fixed)
+        def region(*_): self.win.get_surface().set_input_region(cairo.Region(cairo.RectangleInt(*at, card.get_width(), card.get_height())))
+        def begin(g, x, y):
+            if at[0] <= x < at[0] + card.get_width() and at[1] <= y < at[1] + page.compute_bounds(card)[1].get_y(): self.start = tuple(at)
+            else: g.set_state(Gtk.EventSequenceState.DENIED)
+        def move(_, dx, dy):
+            for i, d, most in (0, dx, room.width - card.get_width()), (1, dy, room.height - card.get_height()): at[i] = int(max(0, min(self.start[i] + d, most)))
+            fixed.move(card, *at)
+            region()
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", begin)
+        drag.connect("drag-update", move)
+        fixed.add_controller(drag)
+        self.win.connect("map", lambda w: w.get_surface().connect_after("layout", region))
+
+def taken():
+    """a window is open already"""
+    try: return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", ("monolith.QuickSearch",)), None, 0, 1000, None).unpack()[0]
+    except GLib.Error: return False
 
 if sys.argv[1:] == ["test"]:
     assert address(" a  b&c\n", "https://duckduckgo.com/?q={searchTerms}", True) == "https://duckduckgo.com/?q=a+b%26c&kae=d"
@@ -138,5 +185,7 @@ if sys.argv[1:] == ["test"]:
     assert address("http://x.y/z", GOOGLE, True) == "http://x.y/z"
     assert [is_dark(s, b) for s, b in ((1, "#ffffff"), (2, "#000000"), (0, "#15181c"), (0, "#f4f4f4"))] == [True, False, True, False]
     print(engine())
-elif not WebKit: Gio.AppInfo.launch_default_for_uri(address(sys.argv[6], engine(), False), None)
-elif __name__ == "__main__": App().run(["quick-search", *sys.argv[1:]])
+elif __name__ == "__main__":
+    q = "" if WebKit and not taken() else sys.stdin.read()
+    if WebKit and (q.strip() or not taken()): App().run(["quick-search", *sys.argv[1:6], q])
+    elif q.strip(): Gio.AppInfo.launch_default_for_uri(address(q, engine(), False), None)

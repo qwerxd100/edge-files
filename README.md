@@ -17,6 +17,7 @@ For Linux on Wayland.
 
 Drag selected text there instead, and a small browser opens with your default browser's search engine and
 your system's dark or light theme. A dragged link opens as a page. Nothing is kept once it's closed.
+It can be moved by its top.
 
 Results are saved beside the original and never over another file. Everything but the search runs on your computer.
 Only Organize moves your files. It refuses your home folder and code projects.

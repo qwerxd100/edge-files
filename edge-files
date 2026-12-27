@@ -467,7 +467,7 @@ class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="io.github.qwerxd100.EdgeFiles")
         self.files, self.page, self.secs, self.turn, self.strips, self.monitor = [], "main", 0, 0, [], None
-        self.jobs, self.panel, self.leaving = queue.Queue(), None, 0
+        self.jobs, self.panel, self.leaving, self.ready = queue.Queue(), None, 0, None
 
     def do_activate(self):
         if self.panel: return self.show()  # (started again: the menu)
@@ -528,6 +528,9 @@ class App(Gtk.Application):
         def enter(*_):
             if monitor: self.show(monitor)
             self.stay(); over(True)
+            kinds = d.get_current_drop().get_formats()
+            # (a link dragged from a page comes as a list too, with the page's own kinds beside it)
+            if any(map(kinds.contain_mime_type, ("text/html", "text/x-moz-url"))) or not kinds.contain_mime_type("text/uri-list"): self.browser(monitor)
             return Gdk.DragAction.COPY
         def leave(*_): over(False); self.leave()
         d.connect("enter", enter)
@@ -542,9 +545,20 @@ class App(Gtk.Application):
         if files: return self.take(files)
         what = next((u for u in uris if u.startswith(("https://", "http://"))), "") if isinstance(v, Gdk.FileList) else v.strip()
         if not what: return False
-        screen = monitor or self.monitor
-        subprocess.Popen([sys.executable, Path(__file__).resolve().parent / "quicksearch.py", screen.get_connector() or "" if screen else "", "#121214", "#26262c", "#ececf0", "#8fb4ff", what[:2000]], stdin=subprocess.DEVNULL)
+        p, self.ready = self.browser(monitor), None
+        try: p.stdin.write(what[:2000].encode()); p.stdin.close()
+        except BrokenPipeError: return False
         return True
+
+    def browser(self, monitor):
+        """the mini browser, made ready while text is still dragged: it only has to be told what to look for. Told nothing in half a minute, it ends"""
+        if self.ready and self.ready.poll() is None: return self.ready
+        screen = monitor or self.monitor
+        p = self.ready = subprocess.Popen([sys.executable, Path(__file__).resolve().parent / "quicksearch.py", screen.get_connector() or "" if screen else "", "#121214", "#26262c", "#ececf0", "#8fb4ff"], stdin=subprocess.PIPE)
+        def unused():
+            if self.ready is p: self.ready = None; p.stdin.close()
+        GLib.timeout_add_seconds(30, unused)
+        return p
 
     def show(self, monitor=None):
         if monitor and self.edge and not self.panel.get_visible(): self.monitor = monitor; Layer.set_monitor(self.panel, monitor)
