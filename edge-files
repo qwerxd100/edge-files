@@ -18,6 +18,7 @@ try:
     from gi.repository import Gtk4LayerShell as Layer
 except (ValueError, ImportError): Layer = None
 
+HINT = "Drop files, or text to search"
 DISCORD, EMAIL = 20, 18  # MB: Discord's limit, and what mail servers take once it's encoded
 PICTURE = set("png jpg jpeg webp avif bmp tif tiff heic heif jxl svg ico gif".split())
 SOUND = set("mp3 ogg oga opus flac wav m4a aac wma aiff".split())
@@ -130,7 +131,8 @@ def make(job, stem, e, work):
 
 # ── the work ──
 
-MAGICK = "magick" if shutil.which("magick") else "convert"
+MAGICK = "magick" if shutil.which("magick") else "convert"  # (ImageMagick 6 has only the second)
+ZIP = next((z for z in ("7z", "7zz", "7za") if shutil.which(z)), "7z")
 def first(f): return f"{f}[0]"  # (a picture that moves has several)
 def smaller(f, t):
     if size(t) >= size(f): raise Failed("It's as small as it gets already")
@@ -243,7 +245,7 @@ def cutout(job):
         c = [v[i:i + 4] for i in range(0, 16, 4)]
         if any(x[3] < 250 for x in c): raise Failed("It has no background already")
         if any(abs(x[i] - c[0][i]) > 24 for x in c for i in range(3)): raise Failed("Works on a plain, one-colour background only")
-        job.run(MAGICK, first(f), "-auto-orient", "-bordercolor", "rgb({},{},{})".format(*c[0]), "-border", "1", "-alpha", "set", "-fuzz", "9%", "-fill", "none", "-draw", "alpha 0,0 floodfill", "-shave", "1x1", t)
+        job.run(MAGICK, first(f), "-auto-orient", "-bordercolor", "rgb({},{},{})".format(*c[0]), "-border", "1", "-alpha", "set", "-fuzz", "9%", "-fill", "none", "-floodfill", "+0+0", "rgb({},{},{})".format(*c[0]), "-shave", "1x1", t)
     return make(job, f"{f.stem} (no background)", "png", work)
 
 def text(job):
@@ -260,7 +262,7 @@ def text(job):
         if shutil.which("wl-copy"): subprocess.run(["wl-copy"], input=s.encode())
     return make(job, f"{f.stem} (text)", "txt", work)
 
-def pack(job): return make(job, job.name if len(job.files) == 1 else "Archive", "zip", lambda t: job.run("7z", "a", "-tzip", "-spd", "-bso0", "-bsp0", "-y", t, "--", *job.files))
+def pack(job): return make(job, job.name if len(job.files) == 1 else "Archive", "zip", lambda t: job.run(ZIP, "a", "-tzip", "-spd", "-bso0", "-bsp0", "-y", t, "--", *job.files))
 
 def pdf(job):
     if kind(job.files[0]) == "pdf": return make(job, "Joined", "pdf", lambda t: job.run("pdfunite", *job.files, t))
@@ -338,6 +340,7 @@ window.strip { background: rgba(0, 0, 0, 0.01); min-width: 4px; min-height: 1px;
 .panel button { background: #26262c; color: #ececf0; border: none; box-shadow: none; border-radius: 12px; padding: 9px 12px; }
 .panel button:hover { background: #363640; }
 .panel button.main { background: #8fb4ff; color: #0d1a33; }
+.panel button.row { background: transparent; } .panel button.row:hover { background: #26262c; }
 .panel button.flat { background: transparent; padding: 6px; }
 .panel button image { color: #8fb4ff; } .panel button.main image { color: #0d1a33; }
 .panel progressbar progress { background: #8fb4ff; } .panel progressbar trough, .panel progressbar progress { min-height: 4px; border: none; }
@@ -516,8 +519,12 @@ class App(Gtk.Application):
 
     def takes_files(self, w, monitor=None):
         d = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        d.set_gtypes([Gdk.FileList, str])
         def over(on):
-            if not self.files: self.drop.add_css_class("over") if on else self.drop.remove_css_class("over")
+            if self.files: return
+            words = on and d.get_current_drop() and not d.get_current_drop().get_formats().contain_mime_type("text/uri-list")
+            self.hint.set_label("Let go to search" if words else "Let go" if on else HINT)
+            self.drop.add_css_class("over") if on else self.drop.remove_css_class("over")
         def enter(*_):
             if monitor: self.show(monitor)
             self.stay(); over(True)
@@ -525,8 +532,19 @@ class App(Gtk.Application):
         def leave(*_): over(False); self.leave()
         d.connect("enter", enter)
         d.connect("leave", leave)
-        d.connect("drop", lambda _, l, *a: self.take([Path(p) for f in l.get_files() if (p := f.get_path())]))
+        d.connect("drop", lambda _, v, *a: self.dropped(v, monitor))
         w.add_controller(d)
+
+    def dropped(self, v, monitor):
+        """files are held; a link or text is looked up in the mini browser"""
+        uris = [f.get_uri() for f in v.get_files()] if isinstance(v, Gdk.FileList) else [l.strip() for l in v.splitlines()]
+        files = [Path(p) for u in uris if u.startswith("file://") and (p := Gio.File.new_for_uri(u).get_path())]
+        if files: return self.take(files)
+        what = next((u for u in uris if u.startswith(("https://", "http://"))), "") if isinstance(v, Gdk.FileList) else v.strip()
+        if not what: return False
+        screen = monitor or self.monitor
+        subprocess.Popen([sys.executable, Path(__file__).resolve().parent / "quicksearch.py", screen.get_connector() or "" if screen else "", "#121214", "#26262c", "#ececf0", "#8fb4ff", what[:2000]], stdin=subprocess.DEVNULL)
+        return True
 
     def show(self, monitor=None):
         if monitor and self.edge and not self.panel.get_visible(): self.monitor = monitor; Layer.set_monitor(self.panel, monitor)
@@ -620,24 +638,33 @@ class App(Gtk.Application):
         empty(self.top)
         if not self.files:
             self.drop = Gtk.Box(orientation=1, spacing=14, css_classes=["card", "drop"])
-            self.drop.append(Gtk.Label(label="Drop files or a folder here"))
+            self.hint = Gtk.Label(label=HINT)
+            self.drop.append(self.hint)
             if shutil.which("wl-paste"): self.drop.append(button("edit-paste", "Paste copied files", self.paste))
             return self.top.append(self.drop)
         f, one = self.files[0], len(self.files) == 1
         head, col = Gtk.Box(spacing=8, css_classes=["card"]), Gtk.Box(orientation=1, hexpand=True)
         col.append(label(f.name if one else f"{len(self.files)} files"))
         col.append(label("Folder" if one and f.is_dir() else human(sum(size(x) for x in self.files if x.is_file())), "dim"))
-        head.append(col); head.append(button("window-close", "Let go", self.let_go, "flat"))
+        head.append(col)
+        if not one: head.append(button(None, "View all", lambda: self.go("main" if self.page == "all" else "all")))
+        head.append(button("window-close", "Let go", self.let_go, "flat"))
         self.top.append(head)
         if self.page == "main": return self.grid(self.actions())
         bar = Gtk.Box(spacing=8)
         bar.append(button("go-previous", "Back", lambda: self.go("main"), "flat"))
-        bar.append(label({"fit": "Make it fit", "convert": "Convert to", "trim": "Trim", "organize": "Organize"}[self.page]))
+        bar.append(label({"fit": "Make it fit", "convert": "Convert to", "trim": "Trim", "organize": "Organize", "all": "All files"}[self.page]))
         self.top.append(bar)
         if self.page == "fit":
             self.grid([(None, f"Discord · {DISCORD} MB", lambda: self.do_job("Preparing for Discord", fit(DISCORD))), (None, f"Email · {EMAIL} MB", lambda: self.do_job("Preparing for email", fit(EMAIL)))])
         elif self.page == "convert":
             self.grid([(None, x.upper(), lambda x=x: self.do_job("Converting", convert(x))) for x in FORMATS[kind(f)] if one and x != ext(f) or not one], 4)
+        elif self.page == "all":
+            l = Gtk.Box(orientation=1, spacing=2)
+            for x in self.files:
+                b = button(None, f"{x.name} · {'Folder' if x.is_dir() else human(size(x))}", lambda x=x: Gio.AppInfo.launch_default_for_uri(x.as_uri(), None), "row")
+                b.set_tooltip_text(str(x)); l.append(b)
+            self.top.append(Gtk.ScrolledWindow(child=l, propagate_natural_height=True, max_content_height=360, hscrollbar_policy=Gtk.PolicyType.NEVER))
         elif self.page == "trim":
             scales = []
             for name, at in ("Start", 0), ("End", self.secs):

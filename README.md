@@ -15,7 +15,10 @@ For Linux on Wayland.
 - **PDF and ZIP**: pictures to PDF, PDFs joined, anything packed
 - **Organize a folder** into Pictures, Documents and so on, with undo
 
-Results are saved beside the original and never over another file. Everything runs on your computer.
+Drag selected text there instead, and a small browser opens with your default browser's search engine and
+your system's dark or light theme. A dragged link opens as a page. Nothing is kept once it's closed.
+
+Results are saved beside the original and never over another file. Everything but the search runs on your computer.
 Only Organize moves your files. It refuses your home folder and code projects.
 
 There are two versions.
@@ -25,7 +28,7 @@ There are two versions.
 One Python file, no build. Install what it needs, for example on Arch:
 
 ```bash
-sudo pacman -S --needed gtk4 gtk4-layer-shell python-gobject python-cairo ffmpeg imagemagick 7zip ghostscript poppler tesseract tesseract-data-eng wl-clipboard
+sudo pacman -S --needed gtk4 gtk4-layer-shell python-gobject python-cairo ffmpeg imagemagick 7zip ghostscript poppler tesseract tesseract-data-eng wl-clipboard webkitgtk-6.0 xdg-utils
 ```
 
 Then:
@@ -34,19 +37,24 @@ Then:
 git clone https://github.com/qwerxd100/edge-files && cd edge-files && ./install.sh
 ```
 
-This puts it in `~/.local/bin` and starts it with your desktop through a systemd user service. If your
+It needs GTK 4.12 or newer. This puts it in `~/.local/share/edge-files`, links it in `~/.local/bin` and starts it with your desktop through a systemd user service. If your
 compositor doesn't start `graphical-session.target`, run `edge-files` from its autostart instead.
 `./install.sh remove` takes it away.
 
 Without ffmpeg, Tesseract or another tool, only the actions that use it fail, and they say what's missing.
 Text is read in the languages you have Tesseract data for.
 
-Tested on niri. It should work on other compositors with layer shell (Hyprland, Sway, KDE Plasma).
-GNOME has no layer shell, so there it opens as an ordinary window, without the edge and pinning.
+Without WebKitGTK, a search opens in your browser. The search engine is read from browsers built on Chromium
+(Chrome, Chromium, Brave, Vivaldi, Edge, Helium, Flatpaks too); with others, Firefox included, it's Google.
+Google's page stays light in a dark theme.
+
+Tested on niri. On KWin (KDE Plasma) it was only checked that it starts, on two screens at 150 %, not dragging.
+Hyprland and Sway have layer shell too, but weren't tried. GNOME has none, so there it opens as an ordinary
+window, without the edge and pinning.
 
 ## With Monolith
 
-If you run the [Monolith](https://github.com/apolloKapa/monolith) shell, the patch adds a Files tool to its
+If you run the [Monolith](https://github.com/apolloKapa/monolith) shell, the patch adds a Files tool and the search to its
 own Quick access menu. It's made for Monolith 8.2.1 and needs Rust 1.94 or newer. Next to the `edge-files` folder:
 
 ```bash

@@ -12,18 +12,19 @@ index feb57fe..02b88e7 100644
      let Ok(mut c) = Command::new("wl-copy").args(["-t", kind]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
      let put = c.stdin.take().is_some_and(|mut i| i.write_all(t.as_bytes()).is_ok());
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 0d9fe99..0b42042 100644
+index 0d9fe99..1a5bb1a 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
-@@ -172,6 +172,7 @@ mod thrown;
+@@ -172,6 +172,8 @@ mod thrown;
  mod reader;
  mod translate;
  mod quick;
 +mod quickfiles;
++mod quicksearch;
  mod quicktools;
  mod board;
  mod boardwin;
-@@ -1077,7 +1078,7 @@ struct WsAnim { name: String, layer: LayerSurface, pool: Option<SlotPool>, size:
+@@ -1077,7 +1079,7 @@ struct WsAnim { name: String, layer: LayerSurface, pool: Option<SlotPool>, size:
  struct PinWin { img: tiny_skia::Pixmap,
      /// the picture as it's shown (the buffers' order: blue first; `img` is as its file has it)
      shown: tiny_skia::Pixmap,
@@ -32,7 +33,7 @@ index 0d9fe99..0b42042 100644
      /// held: how far the pointer has gone since (its own movements), whether it has moved yet; the
      /// last click (double-click)
      grab: Option<(f64, f64, bool)>, last_at: Option<(f64, f64)>, last: Option<Instant>,
-@@ -2753,6 +2754,7 @@ fn main() {
+@@ -2753,6 +2755,7 @@ fn main() {
              for i in 0..app.widgets.len() { if matches!(app.widgets[i].spec.kind.as_str(), "convert" | "download") { app.draw_widget(i); } }
              app.widedit_live();
              if app.hub.as_ref().is_some_and(|h| h.tab >= 9) { app.draw_hub(); }
@@ -40,15 +41,23 @@ index 0d9fe99..0b42042 100644
          }
      }).expect("convert source");
      // (the launcher's file search done on its thread: the list again, if that's still what's typed (#472))
-@@ -3438,6 +3440,7 @@ fn main() {
+@@ -3438,6 +3441,15 @@ fn main() {
              match to {
                  DropTo::AppImages => { let files = appimages::dropped(&uris); app.add_appimages(files); app.drop_end(n, true); }
                  DropTo::Convert(item) => { app.convert_dropped(&item, &uris); app.drop_end(n, true); }
-+                DropTo::Files => { let ok = quickfiles::take(&uris); app.drop_end(n, ok); }
++                DropTo::Files => {
++                    let ok = if let Some(what) = quicksearch::wanted(&uris) {
++                        let out = app.quick.iter().find(|q| q.bar.is_some()).map(|q| q.name.clone()).unwrap_or_default();
++                        let ik = quicktools::ink(&app.painter);
++                        quicksearch::open(&out, [ik.container, ik.control, ik.text, ik.accent], what);
++                        true
++                    } else { quickfiles::take(&uris) };
++                    app.drop_end(n, ok);
++                }
                  to => {
                      let done = done_tx.clone();
                      std::thread::spawn(move || { let (ok, bad) = drop_files(to, &uris, copy); drop_problems(&bad); let _ = done.send((n, ok)); });
-@@ -11710,7 +11713,7 @@ impl App {
+@@ -11710,7 +11722,7 @@ impl App {
          layer.commit();
          let mut shown = img.clone();
          for px in shown.data_mut().chunks_exact_mut(4) { px.swap(0, 2); }
@@ -57,7 +66,7 @@ index 0d9fe99..0b42042 100644
      }
  
      /// a picture file pinned, its own size, centred on the focused screen
-@@ -12065,7 +12068,7 @@ impl App {
+@@ -12065,7 +12077,7 @@ impl App {
          if pw.pool.is_none() { pw.pool = SlotPool::new((w * h * 4) as usize * 2, &self.shm).ok(); }
          let Some(pool) = &mut pw.pool else { return };
          let Ok((buffer, canvas)) = pool.buffer_exact(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
@@ -66,7 +75,7 @@ index 0d9fe99..0b42042 100644
          let s = pw.layer.wl_surface();
          s.set_buffer_scale(pw.scale);
          s.damage_buffer(0, 0, w, h);
-@@ -12088,6 +12091,7 @@ impl App {
+@@ -12088,6 +12100,7 @@ impl App {
              PointerEventKind::Press { button: 0x110, .. } => {
                  match hit {
                      Some(pin::Hit::Close) => { self.pins.remove(i); return; }
@@ -74,7 +83,7 @@ index 0d9fe99..0b42042 100644
                      Some(pin::Hit::Copy) => { if let Ok(png) = pw.img.encode_png() { std::thread::spawn(move || { if let Ok(mut c) = std::process::Command::new("wl-copy").args(["--type", "image/png"]).stdin(std::process::Stdio::piped()).spawn() { use std::io::Write; if let Some(si) = c.stdin.as_mut() { let _ = si.write_all(&png); } drop(c.stdin.take()); let _ = c.wait(); } }); } return; }
                      Some(pin::Hit::Edit) => {
                          let f = crate::secure::runtime_dir().join(format!("monolith-pin-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
-@@ -12116,7 +12120,7 @@ impl App {
+@@ -12116,7 +12129,7 @@ impl App {
              PointerEventKind::Axis { vertical, .. } => {
                  let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
                  if d == 0.0 { return; }
@@ -83,7 +92,7 @@ index 0d9fe99..0b42042 100644
              }
              _ => return,
          }
-@@ -19128,6 +19132,8 @@ impl App {
+@@ -19128,6 +19141,8 @@ impl App {
                      sk.save_view();
                  }
              }
@@ -92,7 +101,7 @@ index 0d9fe99..0b42042 100644
              Pad | Size => {}
          }
          self.draw_quick(qi);
-@@ -19204,6 +19210,7 @@ impl App {
+@@ -19204,6 +19219,7 @@ impl App {
          let k_open = b.open.now();
          if std::env::var_os("MONOLITH_BAR_DEBUG").is_some() { eprintln!("quick draw: out {k_out:.3} open {k_open:.3} in_frame {} size {:?}", self.in_frame, b.size); }
          // gone into the edge: let go of
@@ -100,7 +109,7 @@ index 0d9fe99..0b42042 100644
          if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; return; }
          let vertical = b.edge == "left" || b.edge == "right";
          let (sw, sh) = (b.size.0 as f32, b.size.1 as f32);
-@@ -19314,7 +19321,7 @@ impl App {
+@@ -19314,7 +19330,7 @@ impl App {
                  let shift = |cb: (f32, f32, f32, f32), d: f32| if vertical { (cb.0, cb.1 + d, cb.2, cb.3) } else { (cb.0 + d, cb.1, cb.2, cb.3) };
                  let d = quicktools::Data { timer: self.timer, notes: &self.quick_notes, stats: &self.stats };
                  let mut draw_tool = |painter: &mut draw::Painter, pm: &mut tiny_skia::PixmapMut, t: &str, cb: (f32, f32, f32, f32), alpha: f32, hover: Option<&quicktools::Hit>| -> Vec<(f32, f32, f32, f32, quicktools::Hit)> {
@@ -109,7 +118,7 @@ index 0d9fe99..0b42042 100644
                          quicktools::paint(painter, pm, sc as f32, t, (cb.0 + 4.0, cb.1 + 4.0, cb.2 - 8.0, cb.3 - 8.0), &self.quick_tools, &d, hover, alpha)
                      } else { quick::paint_placeholder(painter, pm, sc as f32, cb, t, alpha); Vec::new() }
                  };
-@@ -22666,7 +22673,7 @@ use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_dat
+@@ -22666,12 +22682,12 @@ use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_dat
  
  /// where dropped files go (Convert: a Convert widget, by its id; it takes links too)
  #[derive(Clone, Debug, PartialEq)]
@@ -118,7 +127,13 @@ index 0d9fe99..0b42042 100644
  
  /// the kind of what's held that a drop target takes: files as a list (text/uri-list); a Convert
  /// widget takes text too (a link dragged from a browser or a chat)
-@@ -22689,7 +22696,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
+ fn drop_mime(to: &DropTo, offered: &[String]) -> Option<&'static str> {
+-    let want: &[&'static str] = if matches!(to, DropTo::Convert(_)) { &["text/uri-list", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] } else { &["text/uri-list"] };
++    let want: &[&'static str] = if matches!(to, DropTo::Convert(_) | DropTo::Files) { &["text/uri-list", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] } else { &["text/uri-list"] };
+     want.iter().copied().find(|m| offered.iter().any(|t| t == m))
+ }
+ 
+@@ -22689,7 +22705,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
          DropTo::Trash if copy => (false, vec!["Only a move goes to the Trash".into()]),
          DropTo::Trash => if deskicons::to_trash(&files) { (true, Vec::new()) } else { (false, vec!["The Trash didn't take them".into()]) },
          DropTo::Into(dir) => { let bad = put_into(&files, &dir, copy); (bad.is_empty(), bad) }
@@ -127,7 +142,7 @@ index 0d9fe99..0b42042 100644
      }
  }
  
-@@ -22789,6 +22796,7 @@ impl App {
+@@ -22789,6 +22805,7 @@ impl App {
      /// where files held over a surface would go
      fn drop_target(&self, surface: &wl_surface::WlSurface) -> Option<DropTo> {
          if self.appimg_win.as_ref().is_some_and(|w| w.p.layer.wl_surface() == surface && w.p.closing.is_none()) { return Some(DropTo::AppImages); }
@@ -135,7 +150,7 @@ index 0d9fe99..0b42042 100644
          // (the Convert and Download menus)
          if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
          // (a Convert widget: each widget is its own surface)
-@@ -22796,6 +22804,31 @@ impl App {
+@@ -22796,6 +22813,31 @@ impl App {
          self.icon_drop_into(surface).map(|(_, to)| to)
      }
  
@@ -157,7 +172,7 @@ index 0d9fe99..0b42042 100644
 +        self.draw_quick(qi);
 +    }
 +    fn quick_drag_gone(&mut self) {
-+        quickfiles::hover(false);
++        quickfiles::hover(false, false);
 +        for qi in 0..self.quick.len() {
 +            self.quick[qi].resting = None;
 +            if let Some(b) = &mut self.quick[qi].bar { b.on_it = false; self.quick_hide_later(qi); }
@@ -167,7 +182,7 @@ index 0d9fe99..0b42042 100644
      /// files or links dropped on a Convert widget: made into the format it has picked
      fn convert_dropped(&mut self, item: &str, text: &str) {
          if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
-@@ -22808,10 +22841,16 @@ impl App {
+@@ -22808,10 +22850,17 @@ impl App {
  }
  
  impl DataDeviceHandler for App {
@@ -178,14 +193,15 @@ index 0d9fe99..0b42042 100644
 +        if offer.with_mime_types(|m| drop_mime(&DropTo::Files, m)).is_some() { self.quick_drag(surface, x, y); }
          match &to {
 +            Some(DropTo::Files) => {
-+                offer.accept_mime_type(offer.serial, Some("text/uri-list".into()));
++                let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Files, m));
++                offer.accept_mime_type(offer.serial, mime.map(String::from));
 +                offer.set_actions(DndAction::Copy, DndAction::Copy);
-+                quickfiles::hover(true);
++                quickfiles::hover(true, mime != Some("text/uri-list"));
 +            }
              // (copied, never moved: the originals stay where they are)
              Some(DropTo::Convert(item)) => {
                  let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
-@@ -22843,6 +22882,7 @@ impl DataDeviceHandler for App {
+@@ -22843,6 +22892,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -193,15 +209,15 @@ index 0d9fe99..0b42042 100644
      }
      fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, x: f64, y: f64) {
          // (a file or a link held over the bar's Convert or Download: its menu opens, to drop it there.
-@@ -22860,6 +22900,7 @@ impl DataDeviceHandler for App {
+@@ -22860,6 +22910,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
          self.icon_drop_hover(None);
          wconvert::hover(None);
-+        quickfiles::hover(false);
++        quickfiles::hover(false, false);
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let Some(to) = self.drop_target(&offer.surface) else { return };
          let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
-@@ -22920,7 +22961,7 @@ impl DataOfferHandler for App {
+@@ -22920,7 +22971,7 @@ impl DataOfferHandler for App {
      fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, offer: &mut DragOffer, _: DndAction) {
          match self.drop_target(&offer.surface) {
              Some(DropTo::AppImages) => offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy),
@@ -210,6 +226,73 @@ index 0d9fe99..0b42042 100644
              Some(DropTo::Trash) => offer.set_actions(DndAction::Move, DndAction::Move),
              Some(_) => offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move),
              None => {}
+diff --git a/monolith/native/bar/src/niri.rs b/monolith/native/bar/src/niri.rs
+index 3957669..53729cf 100644
+--- a/monolith/native/bar/src/niri.rs
++++ b/monolith/native/bar/src/niri.rs
+@@ -40,6 +40,8 @@ pub struct State {
+     tiles: HashMap<u64, (Option<[f64; 4]>, bool)>,
+     /// each window's tile size, also when niri gives no place for it (a fullscreen window has none)
+     sizes: HashMap<u64, [f64; 2]>,
++    /// each workspace's active window, when the compositor says (niri)
++    front: HashMap<u64, u64>,
+ }
+ 
+ fn tile_size(l: &Value) -> Option<[f64; 2]> { l["tile_size"].as_array().and_then(|p| Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])) }
+@@ -56,6 +58,7 @@ impl State {
+         let Some((kind, body)) = v.as_object().and_then(|o| o.iter().next()) else { return };
+         match kind.as_str() {
+             "WorkspacesChanged" => {
++                self.front = body["workspaces"].as_array().into_iter().flatten().filter_map(|w| Some((w["id"].as_u64()?, w["active_window_id"].as_u64()?))).collect();
+                 self.workspaces = body["workspaces"].as_array().map(|a| a.iter().map(|w| Workspace {
+                     id: w["id"].as_u64().unwrap_or(0),
+                     idx: w["idx"].as_u64().unwrap_or(0),
+@@ -75,6 +78,10 @@ impl State {
+                     if focused { w.focused = w.id == id; }
+                 }
+             }
++            "WorkspaceActiveWindowChanged" => {
++                if let Some(ws) = body["workspace_id"].as_u64() { match body["active_window_id"].as_u64() { Some(id) => { self.front.insert(ws, id); } None => { self.front.remove(&ws); } } }
++                return;
++            }
+             "WindowsChanged" => {
+                 // (those there when the shell starts aren't new)
+                 if !std::mem::replace(&mut self.primed, true) { for w in body["windows"].as_array().into_iter().flatten() { if let Some(id) = w["id"].as_u64() { self.met.insert(id); } } }
+@@ -167,10 +174,12 @@ impl State {
+     /// a window as big as the whole screen (w × h) on `output`'s workspace now: fullscreen there
+     pub fn covers(&self, output: &str, w: f64, h: f64) -> bool {
+         let Some(ws) = self.workspaces.iter().find(|z| z.output.as_deref() == Some(output) && z.active) else { return false };
+-        // (niri gives a fullscreen window no place, only its size: tiled and the screen's size is enough)
++        // (niri gives a fullscreen window no place, only its size: tiled and the screen's size is enough,
++        // unless another tiled window is the active one: it's scrolled off the screen then)
++        let off = |id: u64| self.front.get(&ws.id).is_some_and(|f| *f != id && self.tiles.get(f).is_some_and(|t| !t.1));
+         self.windows.iter().filter(|(_, win)| win.1 == Some(ws.id)).any(|(id, _)| match (self.tiles.get(id), self.sizes.get(id)) {
+             (Some((Some([x, y, tw, th]), _)), _) => *x <= 1.0 && *y <= 1.0 && *tw >= w - 1.0 && *th >= h - 1.0,
+-            (Some((None, false)), Some([tw, th])) => *tw >= w - 1.0 && *th >= h - 1.0,
++            (Some((None, false)), Some([tw, th])) => *tw >= w - 1.0 && *th >= h - 1.0 && !off(*id),
+             _ => false,
+         })
+     }
+@@ -416,3 +425,19 @@ mod bridge_tests {
+         assert!(helper_window("org.kde.xwaylandvideobridge") && helper_window("XwaylandVideoBridge") && !helper_window("firefox"));
+     }
+ }
++
++#[cfg(test)]
++mod covers_tests {
++    use super::State;
++    use serde_json::json;
++    /// a fullscreen game scrolled off by the window beside it doesn't cover the screen
++    #[test]
++    fn only_a_fullscreen_window_on_the_screen_covers_it() {
++        let win = |id: u64, size: [f64; 2], fl: bool| json!({ "id": id, "app_id": "a", "title": "", "workspace_id": 2, "is_floating": fl, "layout": { "tile_size": size, "tile_pos_in_workspace_view": null } });
++        let mut s = State::default();
++        s.apply(json!({ "WorkspacesChanged": { "workspaces": [{ "id": 2, "idx": 1, "output": "e", "is_active": true, "is_focused": true, "active_window_id": 47 }] } }));
++        s.apply(json!({ "WindowsChanged": { "windows": [win(47, [1920.0, 1080.0], false), win(29, [1920.0, 1026.0], false), win(5, [300.0, 300.0], true)] } }));
++        let mut front = |id: Option<u64>| { s.apply(json!({ "WorkspaceActiveWindowChanged": { "workspace_id": 2, "active_window_id": id } })); s.covers("e", 1920.0, 1080.0) };
++        assert!(front(Some(47)) && !front(Some(29)) && front(Some(5)) && front(None) && front(Some(47)));
++    }
++}
 diff --git a/monolith/native/bar/src/pin.rs b/monolith/native/bar/src/pin.rs
 index 4816094..d7e6a1e 100644
 --- a/monolith/native/bar/src/pin.rs
@@ -326,10 +409,10 @@ index f35ee9f..8f63852 100644
  /// the curves joining it to the edge (Theme.islandEar): none when square or cut
 diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
 new file mode 100644
-index 0000000..0d922a5
+index 0000000..e87a876
 --- /dev/null
 +++ b/monolith/native/bar/src/quickfiles.rs
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,725 @@
 +//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
 +//! them; pick what to do and the result is saved beside the original. The work itself is a job of
 +//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
@@ -372,13 +455,15 @@ index 0000000..0d922a5
 +const EMAIL: u32 = 18;
 +
 +#[derive(Clone, Copy, Debug, PartialEq)]
-+pub enum Page { Main, Fit, Convert, Cut, Organize }
++pub enum Page { Main, Fit, Convert, Cut, Organize, /* every file held, from this one on */ All(usize) }
++/// how many files a page of All shows
++const ROWS: usize = 10;
 +
 +#[derive(Clone, Debug, PartialEq)]
-+pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), Clear }
++pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, /* one of the files held, opened */ See(usize), LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), Clear }
 +
-+struct State { files: Vec<PathBuf>, page: Page, over: bool, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
-+static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
++struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
++static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
 +
 +/// the local files and folders in a drop or on the clipboard
 +fn parse(text: &str) -> Vec<PathBuf> {
@@ -419,10 +504,10 @@ index 0000000..0d922a5
 +    true
 +}
 +
-+/// files held over it, not dropped yet
-+pub fn hover(on: bool) {
++/// files held over it, not dropped yet (`words`: text, to look up)
++pub fn hover(on: bool, words: bool) {
 +    let mut st = wc::lock(&ST);
-+    if st.over != on { st.over = on; drop(st); wc::changed(); }
++    if (st.over, st.words) != (on, words) { (st.over, st.words) = (on, words); drop(st); wc::changed(); }
 +}
 +
 +pub fn held() -> Vec<PathBuf> { wc::lock(&ST).files.clone() }
@@ -447,6 +532,7 @@ index 0000000..0d922a5
 +            wc::add(LIST, wc::fmt(id), &l);
 +        }
 +        Hit::Crop => if let Some(f) = st.files.first() { crate::reap::bg(Command::new("monolith").arg("edit-image").arg(f).spawn()); }
++        Hit::See(i) => if let Some(f) = st.files.get(i) { crate::reap::bg(Command::new("xdg-open").arg(f).spawn()); }
 +        Hit::Paste => { std::thread::spawn(|| { take(&wc::clipboard()); }); }
 +        Hit::Stop(id) => { drop(st); wc::stop(id); return; }
 +        Hit::Open(id) => if let Some(Job { state: Js::Done(p), .. }) = wc::list(LIST).into_iter().find(|j| j.id == id) {
@@ -773,8 +859,8 @@ index 0000000..0d922a5
 +        let ph = 190.0;
 +        qt::rbox(pm, x, cy, w, ph, 8.0, if st.over { ik.acc_box } else { ik.high }, s);
 +        let fg = if st.over { ik.on_acc_box } else { ik.text };
-+        glyph_f(p, pm, "upload_file", x + w / 2.0, cy + 56.0, 40.0, if st.over { fg } else { ik.accent }, s, false);
-+        mid(p, pm, if st.over { "Let go" } else { "Drop files or a folder here" }, x + w / 2.0, cy + 100.0, 14.0, fg, s);
++        glyph_f(p, pm, if st.over && st.words { "search" } else { "upload_file" }, x + w / 2.0, cy + 56.0, 40.0, if st.over { fg } else { ik.accent }, s, false);
++        mid(p, pm, if st.over && st.words { "Let go to search" } else if st.over { "Let go" } else { "Drop files, or text to search" }, x + w / 2.0, cy + 100.0, 14.0, fg, s);
 +        if !st.over { put(p, pm, (x + w / 2.0 - 100.0, cy + 130.0, 200.0, 36.0), "content_paste", "Paste copied files", false, Hit::Paste, hover, &ik, s, hits); }
 +        cy += ph + 14.0;
 +    } else {
@@ -782,18 +868,20 @@ index 0000000..0d922a5
 +        let f = &st.files[0];
 +        let name = if st.files.len() == 1 { f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { format!("{} files", st.files.len()) };
 +        let sub = if st.files.len() == 1 && f.is_dir() { "Folder".to_string() } else { bytes(st.files.iter().filter(|f| f.is_file()).map(|f| size(f)).sum()) };
-+        let icon = match kind(f) { _ if st.files.len() > 1 => "inventory_2", What::Dir => "folder_open", What::Pdf => "picture_as_pdf", What::Is(Kind::Picture) => "image", What::Is(Kind::Video) => "movie", What::Is(Kind::Sound) => "music_note", _ => "description" };
++        let many = st.files.len() > 1;
++        let icon = if many { "inventory_2" } else { icon_of(f) };
 +        qt::rbox(pm, x, cy, w, 56.0, 4.0, ik.high, s);
 +        glyph_f(p, pm, icon, x + 28.0, cy + 28.0, 26.0, ik.accent, s, true);
-+        let t = qt::cut(p, &name, 14.0, 5, w - 110.0, s);
++        let t = qt::cut(p, &name, 14.0, 5, w - if many { 220.0 } else { 110.0 }, s);
 +        p.text_k(pm, &t, (x + 54.0) * s, (cy + 19.0) * s, 14.0 * s, ik.text, 5);
 +        p.text_k(pm, &sub, (x + 54.0) * s, (cy + 38.0) * s, 12.0 * s, ik.sub, 0);
 +        round(p, pm, x + w - 44.0, cy + 12.0, "close", Hit::LetGo, hover, &ik, s, hits);
++        if many { put(p, pm, (x + w - 160.0, cy + 11.0, 110.0, 34.0), "list", "View all", false, Hit::Go(if matches!(st.page, Page::All(_)) { Page::Main } else { Page::All(0) }), hover, &ik, s, hits); }
 +        cy += 68.0;
 +        cy = match st.page {
 +            Page::Main => tiles(p, pm, (x, cy, w), &actions(&st), hover, &ik, s, hits),
 +            page => {
-+                let name = match page { Page::Fit => "Make it fit", Page::Convert => "Convert to", Page::Cut => "Trim", _ => "Organize" };
++                let name = match page { Page::Fit => "Make it fit", Page::Convert => "Convert to", Page::Cut => "Trim", Page::All(_) => "All files", _ => "Organize" };
 +                round(p, pm, x, cy, "arrow_back", Hit::Go(Page::Main), hover, &ik, s, hits);
 +                p.text_k(pm, name, (x + 42.0) * s, (cy + 16.0) * s, 14.0 * s, ik.text, 5);
 +                sub_page(p, pm, (x, cy + 42.0, w), &st, hover, &ik, s, hits)
@@ -828,6 +916,10 @@ index 0000000..0d922a5
 +        if matches!(j.state, Js::Waiting | Js::Working(..)) { round(p, pm, x + w - 40.0, cy + 8.0, "close", Hit::Stop(j.id), hover, &ik, s, hits); }
 +        cy += 54.0;
 +    }
++}
++
++fn icon_of(f: &Path) -> &'static str {
++    match kind(f) { What::Dir => "folder_open", What::Pdf => "picture_as_pdf", What::Is(Kind::Picture) => "image", What::Is(Kind::Video) => "movie", What::Is(Kind::Sound) => "music_note", _ => "description" }
 +}
 +
 +fn mid(p: &mut Painter, pm: &mut PixmapMut, t: &str, cx: f32, cy: f32, px: f32, col: tiny_skia::Color, s: f32) { let tw = qt::text_w(p, t, px, 5, s); p.text_k(pm, t, (cx - tw / 2.0) * s, cy * s, px * s, col, 5); }
@@ -890,6 +982,29 @@ index 0000000..0d922a5
 +            }
 +            put(p, pm, (x, y + 104.0, w, 38.0), "cut", &format!("Keep {}", clock(st.to - st.from)), true, Hit::Do(Op::Cut(st.from, st.to)), hover, ik, s, hits);
 +            y + 148.0
++        }
++        Page::All(from) => {
++            let mut cy = y;
++            for (i, f) in st.files.iter().enumerate().skip(from).take(ROWS) {
++                let hit = H::Files(Hit::See(i));
++                if hover == Some(&hit) { qt::rbox(pm, x, cy, w, 34.0, 4.0, ik.high, s); }
++                glyph_f(p, pm, icon_of(f), x + 18.0, cy + 17.0, 18.0, ik.accent, s, false);
++                let of = if f.is_dir() { "Folder".to_string() } else { bytes(size(f)) };
++                let ow = qt::text_w(p, &of, 12.0, 0, s);
++                let name = qt::cut(p, &f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 13.0, 0, w - ow - 60.0, s);
++                p.text_k(pm, &name, (x + 38.0) * s, (cy + 17.0) * s, 13.0 * s, ik.text, 0);
++                p.text_k(pm, &of, (x + w - ow - 8.0) * s, (cy + 17.0) * s, 12.0 * s, ik.sub, 0);
++                hits.push((x, cy, w, 34.0, hit));
++                cy += 36.0;
++            }
++            let n = st.files.len();
++            if n > ROWS {
++                mid(p, pm, &format!("{}-{} of {n}", from + 1, (from + ROWS).min(n)), x + w / 2.0, cy + 18.0, 12.5, ik.sub, s);
++                if from > 0 { round(p, pm, x + w / 2.0 - 92.0, cy + 2.0, "chevron_left", Hit::Go(Page::All(from - ROWS)), hover, ik, s, hits); }
++                if from + ROWS < n { round(p, pm, x + w / 2.0 + 60.0, cy + 2.0, "chevron_right", Hit::Go(Page::All(from + ROWS)), hover, ik, s, hits); }
++                cy += 36.0;
++            }
++            cy
 +        }
 +        _ => {
 +            let n: usize = st.plan.iter().map(|x| x.1).sum();
@@ -1015,9 +1130,209 @@ index 0000000..0d922a5
 +        let set = |files: Vec<PathBuf>, page, plan| { let mut st = wc::lock(&ST); (st.files, st.page, st.len, st.from, st.to, st.plan) = (files, page, 95, 12, 60, plan); };
 +        for (n, g) in [("video", Page::Main), ("fit", Page::Fit), ("convert", Page::Convert), ("trim", Page::Cut)] { set(vec![f.clone()], g, Vec::new()); shot(n); }
 +        set(vec![d.join("cat.png")], Page::Main, Vec::new()); shot("picture");
++        let many: Vec<PathBuf> = (1..=23).map(|i| { let f = d.join(format!("Holiday picture with quite a long name, number {i}.png")); std::fs::write(&f, vec![0u8; i * 40_000]).unwrap(); f }).collect();
++        set(many.clone(), Page::Main, Vec::new()); shot("many");
++        for from in [0, 10, 20] { set(many.clone(), Page::All(from), Vec::new()); shot(&format!("all{from}")); }
 +        set(vec![d.clone()], Page::Organize, vec![("Audio", 5), ("Documents", 12), ("Pictures", 21), ("Videos", 9)]); shot("organize");
 +        wc::lock(&wc::JOBS).retain(|j| j.widget != LIST);
 +        let _ = std::fs::remove_dir_all(&d);
++    }
++}
+diff --git a/monolith/native/bar/src/quicksearch.py b/monolith/native/bar/src/quicksearch.py
+new file mode 100644
+index 0000000..fae3c90
+--- /dev/null
++++ b/monolith/native/bar/src/quicksearch.py
+@@ -0,0 +1,142 @@
++# Quick access's mini browser: what was dragged to the edge, searched for in a small window there
++# (arguments: SCREEN BACKGROUND BOX TEXT ACCENT QUERY)
++import ctypes, json, re, subprocess, sys
++from pathlib import Path
++from urllib.parse import quote_plus
++try: ctypes.CDLL("libgtk4-layer-shell.so.0")  # (before GTK loads libwayland)
++except OSError: pass
++import gi
++from gi.repository import Gio, GLib
++try:
++    for n, v in ("Gtk", "4.0"), ("Gdk", "4.0"), ("WebKit", "6.0"): gi.require_version(n, v)
++    from gi.repository import Gdk, Gtk, WebKit
++except (ValueError, ImportError): WebKit = None  # (no web engine: your browser opens instead)
++try:
++    gi.require_version("Gtk4LayerShell", "1.0")
++    from gi.repository import Gtk4LayerShell as Layer
++except (ValueError, ImportError): Layer = None
++
++GOOGLE = "https://www.google.com/search?q={searchTerms}"
++# (browsers built on Chromium keep their settings alike: the .desktop name's start, the folder in ~/.config or in the Flatpak's own)
++BROWSERS = {"helium": "net.imput.helium", "google-chrome": "google-chrome", "chromium": "chromium", "brave": "BraveSoftware/Brave-Browser", "vivaldi": "vivaldi", "microsoft-edge": "microsoft-edge",
++            "com.google.Chrome": "google-chrome", "org.chromium.Chromium": "chromium", "com.brave.Browser": "BraveSoftware/Brave-Browser", "com.vivaldi.Vivaldi": "vivaldi", "com.microsoft.Edge": "microsoft-edge"}
++# (light unless told, whatever the system says. Google's phone page can't be told)
++DARK = {"duckduckgo": "&kae=d"}
++
++def engine():
++    """the default browser's own search engine, as an address with {searchTerms} in it; Google when it can't be told"""
++    try:
++        name = subprocess.run(["xdg-settings", "get", "default-web-browser"], capture_output=True, text=True, timeout=3).stdout.strip().removesuffix(".desktop")
++        # shortcut: Chromium's family only, Firefox keeps it compressed in search.json.mozlz4
++        sub = next(v for k, v in BROWSERS.items() if name.startswith(k))
++        d = next(d for d in (Path.home() / ".var/app" / name / "config" / sub, Path(GLib.get_user_config_dir()) / sub) if d.is_dir())
++        profile = json.loads((d / "Local State").read_text()).get("profile", {}).get("last_used") or "Default"
++        url = json.loads((d / profile / "Preferences").read_text())["default_search_provider_data"]["template_url_data"]["url"]
++        url = re.sub(r"\{(?!searchTerms\})[^}]*\}", "", url.replace("{google:baseURL}", "https://www.google.com/"))
++        if url.startswith(("https://", "http://")) and "{searchTerms}" in url: return url
++    except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.TimeoutExpired): pass
++    return GOOGLE
++
++def is_dark(scheme, bg):
++    """the system's choice (1 dark, 2 light); none made: as the panel is"""
++    return scheme == 1 or scheme != 2 and sum(int(bg[i:i + 2], 16) for i in (1, 3, 5)) < 384
++# (a phone's page: made for a window this narrow)
++PHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
++
++def address(q, url, dark):
++    q = " ".join(q.split())
++    if q.startswith(("https://", "http://")) and " " not in q: return q
++    host = url.split("/")[2]
++    return url.replace("{searchTerms}", quote_plus(q[:300])) + next((v for k, v in DARK.items() if dark and k in host.split(".")), "")
++
++class App(Gtk.Application if WebKit else object):
++    def __init__(self):
++        super().__init__(application_id="monolith.QuickSearch", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
++        self.win = None
++
++    def do_command_line(self, line):  # (one open already: it searches for the new one)
++        screen, bg, box, text, accent, q = line.get_arguments()[1:7]
++        if not self.win: self.build(screen, bg, box, text, accent)
++        self.go(q)
++        self.win.present()
++        return 0
++
++    def go(self, q):
++        self.entry.set_text(" ".join(q.split())[:300])
++        self.view.load_uri(address(q, engine(), self.dark))
++        self.view.grab_focus()
++
++    def build(self, screen, bg, box, text, accent):
++        def scheme(v): self.dark = is_dark(v, bg); Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.dark)
++        try:
++            self.portal = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION, 0, None, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", None)
++            scheme(self.portal.call_sync("ReadOne", GLib.Variant("(ss)", ("org.freedesktop.appearance", "color-scheme")), 0, 1000, None).unpack()[0])
++            self.portal.connect("g-signal", lambda _, sender, name, v: name == "SettingChanged" and v[:2] == ("org.freedesktop.appearance", "color-scheme") and scheme(v[2]))
++        except GLib.Error: scheme(0)
++        css = Gtk.CssProvider()
++        css.load_from_string(f"""
++            window {{ background: transparent; }}
++            .card {{ background: {bg}; color: {text}; border-radius: 18px; padding: 10px; animation: out 180ms ease-out; }}
++            @keyframes out {{ from {{ opacity: 0; transform: translateX(40px); }} }}
++            .card entry {{ background: {box}; color: {text}; border: none; box-shadow: none; outline: none; border-radius: 12px; min-height: 36px; padding: 0 12px; }}
++            .card button {{ background: transparent; color: {text}; border: none; box-shadow: none; border-radius: 12px; min-width: 36px; min-height: 36px; padding: 0; }}
++            .card button:hover {{ background: {box}; }}
++            .card button:disabled {{ opacity: 0.35; }}
++            .card progressbar trough, .card progressbar progress {{ min-height: 2px; border: none; background: transparent; }}
++            .card progressbar progress {{ background: {accent}; }}
++            .page {{ border-radius: 12px; }}""")
++        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 700)
++        monitors = list(Gdk.Display.get_default().get_monitors())
++        monitor = next((m for m in monitors if m.get_connector() == screen), monitors[0])
++        room = monitor.get_geometry()
++        w = self.win = Gtk.ApplicationWindow(application=self, title="Search", default_width=min(480, room.width - 24), default_height=min(780, room.height - 120))
++        if Layer and Layer.is_supported():  # (GNOME has none: an ordinary window)
++            Layer.init_for_window(w)
++            Layer.set_namespace(w, "monolith-quick-search")
++            Layer.set_layer(w, Layer.Layer.OVERLAY)
++            Layer.set_monitor(w, monitor)
++            Layer.set_anchor(w, Layer.Edge.RIGHT, True)
++            Layer.set_margin(w, Layer.Edge.RIGHT, 12)  # (the edge stays free for the next drag)
++            Layer.set_keyboard_mode(w, Layer.KeyboardMode.ON_DEMAND)
++
++        session = WebKit.NetworkSession.new_ephemeral()  # (nothing kept once it's closed)
++        session.connect("download-started", lambda _, d: d.cancel())
++        v = self.view = WebKit.WebView(network_session=session, vexpand=True, overflow=Gtk.Overflow.HIDDEN, css_classes=["page"])
++        v.get_settings().set_enable_site_specific_quirks(False)  # (they'd call it a computer again on some sites, DuckDuckGo's too)
++        v.get_settings().set_user_agent(PHONE)
++        c = Gdk.RGBA(); c.parse(bg); v.set_background_color(c)
++        # (a link that wants a new window opens in this one)
++        def new_window(_, action): v.load_request(action.get_request())
++        v.connect("create", new_window)
++
++        def button(icon, tip, press):
++            b = Gtk.Button(icon_name=icon + "-symbolic", tooltip_text=tip)
++            b.connect("clicked", lambda _: press())
++            return b
++        self.entry = Gtk.Entry(hexpand=True)
++        self.entry.connect("activate", lambda e: e.get_text().strip() and self.go(e.get_text()))
++        back = button("go-previous", "Back", v.go_back)
++        back.set_sensitive(False)
++        def real():
++            if v.get_uri(): Gio.AppInfo.launch_default_for_uri(v.get_uri(), None)
++            w.close()
++        head = Gtk.Box(spacing=6)
++        for x in back, self.entry, button("web-browser", "Open in your browser", real), button("window-close", "Close", w.close): head.append(x)
++        bar = Gtk.ProgressBar()
++        v.connect("notify::estimated-load-progress", lambda *_: bar.set_fraction(v.get_estimated_load_progress() % 1))
++        v.connect("load-changed", lambda *_: back.set_sensitive(v.can_go_back()))
++        card = Gtk.Box(orientation=1, spacing=6, css_classes=["card"])
++        for x in head, bar, v: card.append(x)
++        w.set_child(card)
++        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
++        keys.connect("key-pressed", lambda _, k, *a: k == Gdk.KEY_Escape and (w.close() or True))
++        w.add_controller(keys)
++
++if sys.argv[1:] == ["test"]:
++    assert address(" a  b&c\n", "https://duckduckgo.com/?q={searchTerms}", True) == "https://duckduckgo.com/?q=a+b%26c&kae=d"
++    assert address("a", GOOGLE, False) == "https://www.google.com/search?q=a" == address("a", GOOGLE, True)
++    assert address("http://x.y/z", GOOGLE, True) == "http://x.y/z"
++    assert [is_dark(s, b) for s, b in ((1, "#ffffff"), (2, "#000000"), (0, "#15181c"), (0, "#f4f4f4"))] == [True, False, True, False]
++    print(engine())
++elif not WebKit: Gio.AppInfo.launch_default_for_uri(address(sys.argv[6], engine(), False), None)
++elif __name__ == "__main__": App().run(["quick-search", *sys.argv[1:]])
+diff --git a/monolith/native/bar/src/quicksearch.rs b/monolith/native/bar/src/quicksearch.rs
+new file mode 100644
+index 0000000..b6bed7c
+--- /dev/null
++++ b/monolith/native/bar/src/quicksearch.rs
+@@ -0,0 +1,43 @@
++//! Quick access's mini browser: text dragged to the edge is searched for in a small window there.
++//! A web page needs a web engine, so it's a program of its own (quicksearch.py, WebKitGTK).
++
++use std::process::Command;
++
++use tiny_skia::Color;
++
++/// what was dropped, when it's something to look up: a link as it is, text otherwise. None: files
++/// (or nothing)
++pub fn wanted(drop: &str) -> Option<&str> {
++    let t = drop.trim();
++    if t.is_empty() || t.lines().any(|l| l.trim().starts_with("file://")) { return None; }
++    // (a list of links, as a dragged link comes: its first)
++    Some(t.lines().map(str::trim).find(|l| !l.starts_with('#')).filter(|l| l.starts_with("https://") || l.starts_with("http://")).unwrap_or(t))
++}
++
++// (the painter's colours are in the buffers' order: blue first)
++fn hex(c: Color) -> String { let c = c.to_color_u8(); format!("#{:02x}{:02x}{:02x}", c.blue(), c.green(), c.red()) }
++
++/// the window on `output`, looking for `what`; one open already takes it
++pub fn open(output: &str, colours: [Color; 4], what: &str) {
++    let what: String = what.chars().filter(|c| *c != '\0').take(2000).collect();
++    let mut c = Command::new("python3");
++    c.args(["-c", include_str!("quicksearch.py"), output]).args(colours.map(hex)).arg(what);
++    std::thread::spawn(move || {
++        let out = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).output();
++        let why = match out { Ok(o) if o.status.success() => return, Ok(o) => String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or_default().to_string(), Err(e) => e.to_string() };
++        eprintln!("quick search: {why}");
++        crate::reap::bg(Command::new("notify-send").args(["-a", "Monolith", "--", "The mini browser didn't open", "It needs Python with PyGObject, GTK 4.12 and WebKitGTK 6.0"]).spawn());
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::wanted;
++    #[test]
++    fn text_and_links_are_looked_up_files_are_not() {
++        assert_eq!(wanted("  two\nlines "), Some("two\nlines"));
++        assert_eq!(wanted("# a comment\r\nhttps://a.b/c\r\nhttps://d.e\r\n"), Some("https://a.b/c"));
++        assert_eq!(wanted("/etc/passwd"), Some("/etc/passwd"));
++        for t in ["", " \n", "file:///home/a%20b.png\r\n", "# x\nfile:///a"] { assert_eq!(wanted(t), None, "{t:?}"); }
 +    }
 +}
 diff --git a/monolith/native/bar/src/quicktools.rs b/monolith/native/bar/src/quicktools.rs
