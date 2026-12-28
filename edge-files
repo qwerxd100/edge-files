@@ -250,6 +250,13 @@ def rates(most, secs, share):
     if v < 60: raise Failed("Too long to fit")
     return int(min(v, 12000)), sound, 1080 if v > 2500 else 720 if v > 1000 else 480 if v > 400 else 360
 
+def on_chip(dev, side):
+    """what goes before the video and what makes the picture: read, made smaller and written by the graphics chip"""
+    w, h = scale(side).removeprefix("scale=").split(":")
+    # (what the chip can't read comes from the processor and is sent up)
+    return ["-init_hw_device", f"vaapi=v:{dev}", "-filter_hw_device", "v", "-hwaccel", "vaapi", "-hwaccel_device", "v", "-hwaccel_output_format", "vaapi"], \
+        ["-vf", f"format=nv12|vaapi,hwupload,scale_vaapi=w={w}:h={h}:format=nv12", "-c:v", "h264_vaapi"]
+
 def fit(mb):
     most = mb * 1_000_000
     def work_for(job):
@@ -266,13 +273,16 @@ def fit(mb):
             if kbit < 32: raise Failed("Too long to fit")
             ffmpeg(job, f, t, ["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", f"{kbit}k"], secs=secs)
         def video(t):
-            with tempfile.TemporaryDirectory() as d:
-                for share in 0.95, 0.82:  # (x264 lands a little over now and then: once more, lower)
+            # (the graphics chips first, some ten times quicker; the processor last: always there)
+            for chip in [*sorted(Path("/dev/dri").glob("renderD*")), None]:
+                for share in 0.95, 0.82:  # (it lands a little over now and then: once more, lower)
                     v, a, side = rates(most, secs, share)
-                    both = ["-map", "0:v:0", "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v", f"{v}k", "-vf", scale(side), "-passlogfile", f"{d}/log", "-pass"]
-                    ffmpeg(job, f, "/dev/null", [*both, 1, "-an", "-f", "null"], secs=secs, span=(0, 0.4))
-                    ffmpeg(job, f, t, [*both, 2, "-map", "0:a?", "-c:a", "aac", "-b:a", f"{a}k", "-movflags", "+faststart"], secs=secs, span=(0.4, 1))
-                    if size(t) <= most: return
+                    pre, how = on_chip(chip, side) if chip else ((), ["-vf", scale(side), "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"])
+                    try: ffmpeg(job, f, t, [*how, "-b:v", f"{v}k", "-maxrate", f"{v * 2}k", "-bufsize", f"{v * 4}k", *MAP, "-c:a", "aac", "-b:a", f"{a}k", "-movflags", "+faststart"], pre, secs)
+                    except Failed:
+                        if job.stopped or not chip: raise
+                        break
+                    if 0 < size(t) <= most: return
         def work(t):
             {"picture": pictures, "sound": sound}.get(k, video)(t)
             if size(t) > most: raise Failed(f"Can't get it under {mb} MB")
@@ -516,10 +526,18 @@ class Row(Gtk.Box):
         self.append(self.busy)
         self.stop = button("window-close", "Stop", job.stop, "flat")
         self.open = button("folder-open", "Open the folder", self.show_it, "flat")
-        self.append(self.stop); self.append(self.open)
+        self.copy = button("edit-copy", "Copy the file", self.copy_it, "flat")
+        self.append(self.stop); self.append(self.copy); self.append(self.open)
         carried(col, lambda: [job.out] if job.state == "done" and job.out.exists() else [])
         job.changed = lambda: GLib.idle_add(self.update)
         self.update()
+
+    def copy_it(self):
+        if not self.job.out.exists(): return self.app.tell("The file wasn't copied", "It's gone")
+        self.get_clipboard().set_content(Gdk.ContentProvider.new_for_value(Gdk.FileList.new_from_list([Gio.File.new_for_path(str(self.job.out))])))
+        mark = self.copy.get_child().get_first_child()
+        mark.set_from_icon_name("object-select-symbolic")
+        GLib.timeout_add(1500, lambda: mark.set_from_icon_name("edit-copy-symbolic"))
 
     def show_it(self):
         p = self.job.out
@@ -542,7 +560,8 @@ class Row(Gtk.Box):
         # (why it failed is said whole)
         self.a.set_wrap(j.state == "failed"); self.a.set_ellipsize(0 if j.state == "failed" else 3)
         busy = j.state in ("waiting", "working")
-        self.stop.set_visible(busy); self.open.set_visible(j.state == "done")
+        self.stop.set_visible(busy)
+        for w in self.copy, self.open: w.set_visible(j.state == "done")
         self.busy.set_spinning(busy); self.busy.set_visible(j.state == "working" and j.frac is None)
         self.bar.set_visible(j.state == "working" and j.frac is not None)
         self.bar.set_fraction(j.frac or 0)

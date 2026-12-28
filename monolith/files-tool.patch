@@ -635,10 +635,10 @@ index f35ee9f..8f63852 100644
  /// the curves joining it to the edge (Theme.islandEar): none when square or cut
 diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
 new file mode 100644
-index 0000000..4f74c6a
+index 0000000..b3929a5
 --- /dev/null
 +++ b/monolith/native/bar/src/quickfiles.rs
-@@ -0,0 +1,1048 @@
+@@ -0,0 +1,1077 @@
 +//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
 +//! them; pick what to do and the result is saved beside the original. The work itself is a job of
 +//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
@@ -689,7 +689,7 @@ index 0000000..4f74c6a
 +const ROWS: usize = 10;
 +
 +#[derive(Clone, Debug, PartialEq)]
-+pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, /* one of the files held, opened */ See(usize), /* what's held, to be dragged out */ Held, /* where text is let go of */ Zone(Zone), /* (main.rs: the mini browser) */ Lens, /* what the picture's QR code says */ Qr, Phone, LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), Clear }
++pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, /* one of the files held, opened */ See(usize), /* what's held, to be dragged out */ Held, /* where text is let go of */ Zone(Zone), /* (main.rs: the mini browser) */ Lens, /* what the picture's QR code says */ Qr, Phone, LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), /* a result, to be pasted */ Copy(u64), Clear }
 +
 +struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, zone: Zone, qr: Option<String>, /* a small picture of the one file held */ thumb: Option<Pixmap>, getting: bool, /* bytes of it here */ got: u64, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
 +static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, zone: Zone::Search, qr: None, thumb: None, getting: false, got: 0, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
@@ -942,6 +942,10 @@ index 0000000..4f74c6a
 +        Hit::Open(id) => if let Some(Job { state: Js::Done(p), .. }) = wc::list(LIST).into_iter().find(|j| j.id == id) {
 +            wc::open(if p.is_dir() { &p } else { p.parent().unwrap_or(&p) });
 +        }
++        Hit::Copy(id) => { std::thread::spawn(move || {
++            let ok = carried(&Hit::Open(id)).first().is_some_and(|f| crate::clips::copy_file(f));
++            if ok { *wc::lock(&COPIED) = Some((id, std::time::Instant::now())); wc::changed(); } else { say("The file wasn't copied", "It may be gone, or wl-clipboard isn't installed"); }
++        }); }
 +        Hit::Clear => { drop(st); wc::clear(LIST); return; }
 +    }
 +}
@@ -1126,25 +1130,43 @@ index 0000000..4f74c6a
 +    Some((v.min(12_000.0) as u32, sound as u32, if v > 2500.0 { 1080 } else if v > 1000.0 { 720 } else if v > 400.0 { 480 } else { 360 }))
 +}
 +
++/// (what goes before the video, what makes the picture) on the graphics chip `dev`: read, made smaller
++/// and written there, some ten times quicker than two passes on the processor
++fn on_chip(dev: &Path, v: u32, side: u32) -> (Vec<OsString>, Vec<OsString>) {
++    let mut d = OsString::from("vaapi=v:");
++    d.push(dev);
++    let mut pre = args(&["-init_hw_device"]);
++    pre.push(d);
++    pre.extend(args(&["-filter_hw_device", "v", "-hwaccel", "vaapi", "-hwaccel_device", "v", "-hwaccel_output_format", "vaapi"]));
++    // (what the chip can't read comes from the processor and is sent up)
++    let vf = format!("format=nv12|vaapi,hwupload,{}:format=nv12", scale(side).replacen("scale='", "scale_vaapi=w='", 1).replacen(":'if(gt(iw,ih),trunc", ":h='if(gt(iw,ih),trunc", 1));
++    (pre, args(&["-vf", &vf, "-c:v", "h264_vaapi", "-b:v", &format!("{v}k")]))
++}
++
 +fn fit_video(id: u64, src: &Path, to: &Path, op: Op, most: u64, len: f64) -> Result<(), String> {
-+    let log = std::env::temp_dir().join(format!("monolith-fit-{}-{id}", std::process::id()));
-+    let gone = || for e in ["-0.log", "-0.log.mbtree"] { let mut p = log.as_os_str().to_os_string(); p.push(e); let _ = std::fs::remove_file(p); };
++    let mut chips: Vec<Option<PathBuf>> = std::fs::read_dir("/dev/dri").into_iter().flatten().flatten().map(|e| e.path())
++        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD"))).map(Some).collect();
++    chips.sort();
++    // (the processor last: always there)
++    chips.push(None);
 +    let mut out = Err("Can't get it small enough".to_string());
-+    // (x264 lands a little over now and then: once more, lower)
-+    for share in [0.95, 0.82] {
-+        let Some((v, a, side)) = rates(most, len, share) else { gone(); return Err("Too long to fit".into()) };
-+        let pass = |n: &str, rest: &[&str]| {
-+            let mut x = args(&["-map", "0:v:0", "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v", &format!("{v}k"), "-vf", &scale(side), "-pass", n, "-passlogfile"]);
-+            x.push(log.as_os_str().to_os_string());
-+            x.extend(args(rest));
-+            x
-+        };
-+        let done = ff(id, src, Path::new("/dev/null"), op, &[], &pass("1", &["-an", "-f", "null"]), Some(len), (0.0, 0.4))
-+            .and_then(|()| ff(id, src, to, op, &[], &pass("2", &["-map", "0:a?", "-c:a", "aac", "-b:a", &format!("{a}k"), "-movflags", "+faststart"]), Some(len), (0.4, 1.0)));
-+        if done.is_err() { out = done; break; }
-+        if size(to) <= most { out = Ok(()); break; }
++    for chip in chips {
++        // (it lands a little over now and then: once more, lower)
++        for share in [0.95, 0.82] {
++            let Some((v, a, side)) = rates(most, len, share) else { return Err("Too long to fit".into()) };
++            let (pre, mut x) = match &chip {
++                Some(d) => on_chip(d, v, side),
++                None => (Vec::new(), args(&["-vf", &scale(side), "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-b:v", &format!("{v}k")])),
++            };
++            x.extend(args(&["-maxrate", &format!("{}k", v * 2), "-bufsize", &format!("{}k", v * 4), "-map", "0:v:0", "-map", "0:a?", "-c:a", "aac", "-b:a", &format!("{a}k"), "-movflags", "+faststart"]));
++            match ff(id, src, to, op, &pre, &x, Some(len), (0.0, 1.0)) {
++                Ok(()) if size(to) > 0 && size(to) <= most => return Ok(()),
++                Ok(()) => {}
++                // (stopped, or this chip can't: the next one)
++                Err(e) => { if wc::stopped(id) { return Err(e); } out = Err(e); break; }
++            }
++        }
 +    }
-+    gone();
 +    out
 +}
 +
@@ -1258,6 +1280,8 @@ index 0000000..4f74c6a
 +
 +type Hits = Vec<(f32, f32, f32, f32, H)>;
 +
++/// the result just copied: its button shows a tick for a moment
++static COPIED: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
 +/// something on it moves: another frame is wanted
 +pub static MOVING: AtomicBool = AtomicBool::new(false);
 +/// what moves on it. `scene`: what it shows; another one, and all on it comes in anew
@@ -1398,11 +1422,16 @@ index 0000000..4f74c6a
 +            if n < words.len() { (a, b) = (words[..n].join(" "), words[n..].join(" ")); }
 +        }
 +        if done && hover == Some(&hit) { b = "Drag it out, or click for the folder".into(); }
-+        let room = w - if matches!(j.state, Js::Failed(_) | Js::Stopped) { 58.0 } else { 100.0 };
++        if done && hover == Some(&H::Files(Hit::Copy(j.id))) { b = "Copy the file, to paste it anywhere".into(); }
++        let room = w - if matches!(j.state, Js::Failed(_) | Js::Stopped) { 58.0 } else if done { 128.0 } else { 100.0 };
 +        let (a, b) = (qt::cut(p, &a, 13.0, 5, room, s), qt::cut(p, &b, 12.0, 0, room, s));
 +        p.text_k(pm, &a, (x + 48.0) * s, (cy + 16.0) * s, 13.0 * s, ik.text, 5);
 +        p.text_k(pm, &b, (x + 48.0) * s, (cy + 34.0) * s, 12.0 * s, ik.sub, 0);
-+        if done { hits.push((x, cy, w, 48.0, hit)); glyph_f(p, pm, "folder_open", x + w - 24.0, my, 19.0, ik.sub, s, false); }
++        if done { hits.push((x, cy, w, 48.0, hit)); glyph_f(p, pm, "folder_open", x + w - 24.0, my, 19.0, ik.sub, s, false);
++            let copied = wc::lock(&COPIED).is_some_and(|(i, at)| i == j.id && at.elapsed().as_secs_f32() < 1.5);
++            if copied { mo(|m| m.m.moving = true); }
++            round(p, pm, x + w - 74.0, cy + 8.0, if copied { "check" } else { "content_copy" }, Hit::Copy(j.id), hover, &ik, s, hits);
++        }
 +        if matches!(j.state, Js::Waiting | Js::Working(..)) { round(p, pm, x + w - 40.0, cy + 8.0, "close", Hit::Stop(j.id), hover, &ik, s, hits); }
 +    }
 +}
@@ -2198,7 +2227,7 @@ index def2c5e..98173db 100644
      // held for the whole list, up to ten minutes a model: a scan with its models here waited
      // for the other languages to come (#958))
 diff --git a/monolith/native/bar/src/wconvert.rs b/monolith/native/bar/src/wconvert.rs
-index 0c96ac6..0438a41 100644
+index 0c96ac6..3cfea42 100644
 --- a/monolith/native/bar/src/wconvert.rs
 +++ b/monolith/native/bar/src/wconvert.rs
 @@ -73,7 +73,7 @@ pub enum State {
@@ -2266,6 +2295,15 @@ index 0c96ac6..0438a41 100644
      static LAST: Mutex<Option<Instant>> = Mutex::new(None);
      let frac = frac.map(|f| f.clamp(0.0, 1.0));
      let mut j = lock(&JOBS);
+@@ -257,7 +268,7 @@ fn rename(id: u64, name: &str) {
+     changed();
+ }
+ 
+-fn stopped(id: u64) -> bool { lock(&CANCELLED).contains(&id) }
++pub(crate) fn stopped(id: u64) -> bool { lock(&CANCELLED).contains(&id) }
+ /// a signal to every program of job `id`, and to what they started
+ fn signal(id: u64, sig: libc::c_int) { for (_, pid) in lock(&RUNNING).iter().filter(|r| r.0 == id && r.1 > 0) { unsafe { libc::kill(-pid, sig); } } }
+ 
 @@ -291,7 +302,7 @@ fn work(job: &Job) -> Result<PathBuf, String> {
      let (tx, rx) = mpsc::channel();
      let j = job.clone();

@@ -6,7 +6,7 @@ For Linux on Wayland.
 ![The menu with a video in it](screenshot.png)
 
 - **Compress** pictures, videos, sound and PDFs
-- **Make it fit** under 20 MB (Discord) or 18 MB (email)
+- **Make it fit** under 20 MB (Discord) or 18 MB (email), on the graphics chip where there is one
 - **Convert** between common picture, video and sound formats
 - **Trim** a clip, take the sound out of it or remove the sound
 - **Remove a background**: a plain colour at once, anything else with a model that runs on your computer
