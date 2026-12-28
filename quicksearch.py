@@ -27,7 +27,7 @@ BROWSERS = {"helium": "net.imput.helium", "google-chrome": "google-chrome", "chr
 # (light unless told, whatever the system says)
 DARK = {"duckduckgo": "&kae=d"}
 # (Google mostly sends a light page whatever it's told: turned dark here, pictures as they were)
-NIGHT = """if (location.hostname.split(".").includes("google")) {
+NIGHT = """if (/^(www\\.|images\\.|translate\\.|lens\\.|consent\\.)?google\\.[a-z.]+$/.test(location.hostname)) {
     const s = document.createElement("style")
     s.textContent = `html { background: #fff; filter: invert(.88) hue-rotate(180deg) }
         img, video, canvas, iframe, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) }
@@ -130,8 +130,15 @@ class App(Gtk.Application if WebKit else object):
         css = Gtk.CssProvider()
         css.load_from_string(f"""
             window {{ background: transparent; }}
-            .card {{ background: {bg}; color: {text}; border-radius: 18px; padding: 10px; animation: out 180ms ease-out; }}
-            @keyframes out {{ from {{ opacity: 0; transform: translateX(40px); }} }}
+            .card {{ background: {bg}; color: {text}; border-radius: 18px; padding: 10px; animation: in 260ms cubic-bezier(0.2, 0.9, 0.3, 1); }}
+            @keyframes in {{ from {{ opacity: 0; transform: translateX(60px) scale(0.96); }} }}
+            .card.leaving {{ animation: out 160ms cubic-bezier(0.4, 0, 1, 1) forwards; }}
+            @keyframes out {{ to {{ opacity: 0; transform: translateX(60px) scale(0.96); }} }}
+            .card button, .card entry, .grip {{ transition: 160ms ease-out; }}
+            .card button:active {{ transform: scale(0.88); }}
+            .card entry:focus-within {{ box-shadow: 0 0 0 2px alpha({accent}, 0.6); }}
+            .grip:hover, .top:active .grip {{ background: alpha({text}, 0.6); min-width: 56px; }}
+            .card progressbar {{ transition: opacity 300ms ease-out; }} .card progressbar.done {{ opacity: 0; }}
             .card entry {{ background: {box}; color: {text}; border: none; box-shadow: none; outline: none; border-radius: 12px; min-height: 36px; padding: 0 12px; }}
             .card button {{ background: transparent; color: {text}; border: none; box-shadow: none; border-radius: 12px; min-width: 36px; min-height: 36px; padding: 0; }}
             .card button:hover {{ background: {box}; }}
@@ -182,7 +189,12 @@ class App(Gtk.Application if WebKit else object):
         head = Gtk.Box(spacing=6)
         for x in back, self.entry, button("web-browser", "Open in your browser", real), button("window-close", "Close", w.close): head.append(x)
         bar = Gtk.ProgressBar()
-        v.connect("notify::estimated-load-progress", lambda *_: bar.set_fraction(v.get_estimated_load_progress() % 1))
+        def loaded(*_):
+            n = v.get_estimated_load_progress()
+            bar.set_fraction(n)
+            bar.remove_css_class("done") if v.is_loading() and n < 1 else bar.add_css_class("done")
+        v.connect("notify::estimated-load-progress", loaded)
+        v.connect("notify::is-loading", loaded)
         v.connect("load-changed", lambda *_: back.set_sensitive(v.can_go_back()))
         v.connect("load-changed", lambda *_: self.light_up(v.get_uri()))
         def spoken(*_):
@@ -193,12 +205,18 @@ class App(Gtk.Application if WebKit else object):
             except OSError: pass
         v.connect("notify::uri", spoken)
         card = Gtk.Box(orientation=1, spacing=6, css_classes=["card"])
-        top = Gtk.Box(orientation=1, spacing=8)
+        top = Gtk.Box(orientation=1, spacing=8, css_classes=["top"])
         for x in Gtk.Box(halign=Gtk.Align.CENTER, css_classes=["grip"]), head: top.append(x)
         top.set_cursor_from_name("grab")
         for x in top if over else Gtk.WindowHandle(child=top), bar, v: card.append(x)
         if over: self.movable(card, v, cw, ch, room)
         else: w.set_child(card)
+        def leave(*_):
+            if card.has_css_class("leaving") or not Gtk.Settings.get_default().get_property("gtk-enable-animations"): return False
+            card.add_css_class("leaving")
+            GLib.timeout_add(160, w.destroy)
+            return True
+        w.connect("close-request", leave)
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", lambda _, k, *a: k == Gdk.KEY_Escape and (w.close() or True))
         w.add_controller(keys)

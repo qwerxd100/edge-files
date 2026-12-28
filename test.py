@@ -38,6 +38,28 @@ class Work(unittest.TestCase):
         a = lambda at: float(subprocess.run(["magick", out, "-format", f"%[fx:p{{{at}}}.a]", "info:"], capture_output=True, text=True).stdout)
         self.assertGreater(a("300,200"), 0.9); self.assertLess(a("10,10"), 0.1)
 
+    def test_percent_in_a_name(self):
+        """names ImageMagick would read as something else"""
+        d = self.d / "100% %d"; d.mkdir(); f = d / "a %03d%.png"
+        sh("magick", "-size", "60x40", "xc:white", "-fill", "red", "-draw", "circle 30,20 30,5", self.d / "n.png"); (self.d / "n.png").rename(f)
+        self.assertEqual([self.do(w, f).name for w in (e.cutout, e.pdf, e.convert("jpg"))], ["a %03d% (no background).png", "a %03d%.pdf", "a %03d%.jpg"])
+        self.assertEqual(len(list(d.iterdir())), 4)
+        self.assertEqual(e.thumb_of(f).get_width(), 80)
+
+    def test_a_fetch_let_go_of(self):
+        """it stops, and leaves nothing"""
+        import http.server
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(s): s.send_response(200); s.send_header("Content-Type", "video/mp4"); s.end_headers(); s.wfile.write(b"x" * (3 << 20))
+            def log_message(s, *a): pass
+        s = http.server.HTTPServer(("127.0.0.1", 0), H); e.threading.Thread(target=s.serve_forever, daemon=True).start()
+        was, e.GLib.get_user_special_dir = e.GLib.get_user_special_dir, lambda _: str(self.d)
+        try:
+            l = e.linked(f"http://127.0.0.1:{s.server_port}/a.mp4")
+            self.assertIsNone(e.fetch(l, lambda n: False)); self.assertEqual(list(self.d.iterdir()), [])
+            self.assertEqual([f.name for f in e.fetch(l)], ["a.mp4"])
+        finally: e.GLib.get_user_special_dir = was; s.shutdown()
+
     def test_links(self):
         import http.server, threading
         sh("magick", "-size", "8x8", "xc:red", self.d / "real.webp"); (self.d / "page.png").write_text("<html>")

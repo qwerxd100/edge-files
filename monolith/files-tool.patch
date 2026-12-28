@@ -13,7 +13,7 @@ index feb57fe..02b88e7 100644
      let put = c.stdin.take().is_some_and(|mut i| i.write_all(t.as_bytes()).is_ok());
 diff --git a/monolith/native/bar/src/cutout.rs b/monolith/native/bar/src/cutout.rs
 new file mode 100644
-index 0000000..5bf7080
+index 0000000..eb36a77
 --- /dev/null
 +++ b/monolith/native/bar/src/cutout.rs
 @@ -0,0 +1,66 @@
@@ -45,13 +45,13 @@ index 0000000..5bf7080
 +    let (rgb, gray) = (part("rgb"), part("gray"));
 +    let done = (|| {
 +        let side = format!("{SIDE}x{SIDE}");
-+        let mut first = src.as_os_str().to_os_string();
++        let mut first = wc::magick_path(src);
 +        first.push("[0]");
 +        let mut size = String::new();
 +        wc::run(id, Command::new("magick").arg(&first).args(["-auto-orient", "-print", "%wx%h\n", "-background", "white", "-alpha", "remove", "-colorspace", "sRGB", "-type", "TrueColor", "-resize", &format!("{side}!"), "-depth", "8"]).arg(&rgb), |l| if size.is_empty() { size = l.trim().to_string(); })?;
 +        let exe = std::env::current_exe().ok().filter(|e| e.exists()).unwrap_or_else(|| "/proc/self/exe".into());
 +        wc::run(id, Command::new("nice").args(["-n", "10"]).arg(exe).arg("cutout").arg(reader::file_in(&dir, MODEL.id)).arg(&rgb).arg(&gray), |_| {}).inspect_err(|_| { reader::damaged(&dir, &[MODEL], &[MODEL.id]); })?;
-+        wc::run(id, Command::new("magick").arg(&first).args(["-auto-orient", "-colorspace", "sRGB", "(", "-size", &side, "-depth", "8"]).arg(&gray).args(["-resize", &format!("{size}!"), ")", "-alpha", "off", "-compose", "CopyOpacity", "-composite"]).arg(to), |_| {})
++        wc::run(id, Command::new("magick").arg(&first).args(["-auto-orient", "-colorspace", "sRGB", "(", "-size", &side, "-depth", "8"]).arg(&gray).args(["-resize", &format!("{size}!"), ")", "-alpha", "off", "-compose", "CopyOpacity", "-composite"]).arg(wc::magick_path(to)), |_| {})
 +    })();
 +    for f in [rgb, gray] { let _ = std::fs::remove_file(f); }
 +    done
@@ -84,7 +84,7 @@ index 0000000..5bf7080
 +    (v.len() == SIDE * SIDE && hi > lo).then(|| v.iter().map(|x| ((x - lo) / (hi - lo) * 255.0) as u8).collect())
 +}
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 0d9fe99..e3ba5f5 100644
+index 0d9fe99..dbca555 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
 @@ -172,6 +172,9 @@ mod thrown;
@@ -187,7 +187,7 @@ index 0d9fe99..e3ba5f5 100644
              }
              _ => return,
          }
-@@ -18742,6 +18771,25 @@ impl App {
+@@ -18742,6 +18771,40 @@ impl App {
          let hit = self.quick[qi].bar.as_ref().and_then(|b| b.hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| h.4));
          let Some(b) = self.quick[qi].bar.as_mut() else { return true };
          let vertical = b.edge == "left" || b.edge == "right";
@@ -196,9 +196,24 @@ index 0d9fe99..e3ba5f5 100644
 +                let files = quickfiles::carried(&f);
 +                let (Some(m), Some(dev), false) = (&self.ddm, &self.data_dev, files.is_empty()) else { return true };
 +                let src = m.create_drag_and_drop_source(&self.qh, ["text/uri-list"], DndAction::Copy);
-+                src.start_drag(dev, b.layer.wl_surface(), None, serial);
++                // (under the pointer: what's dragged)
++                let (k, (w, h)) = (b.scale.max(1), quickfiles::CHIP);
++                let (pw, ph) = (w * k, h * k);
++                let icon = self.compositor.create_surface(&self.qh);
++                let pool = SlotPool::new((pw * ph * 4) as usize, &self.shm).ok().and_then(|mut pool| {
++                    let (buffer, canvas) = pool.create_buffer(pw, ph, pw * 4, wl_shm::Format::Argb8888).ok()?;
++                    canvas.fill(0);
++                    quickfiles::chip(&mut self.painter, &mut tiny_skia::PixmapMut::from_bytes(canvas, pw as u32, ph as u32)?, k as f32, &files);
++                    Some((pool, buffer))
++                });
++                src.start_drag(dev, b.layer.wl_surface(), Some(&icon), serial);
++                if let Some((_, buffer)) = &pool {
++                    icon.set_buffer_scale(k);
++                    icon.damage_buffer(0, 0, pw, ph);
++                    if buffer.attach_to(&icon).is_ok() { icon.commit(); }
++                }
 +                let uris = files.iter().map(|f| format!("file://{}\r\n", quickfiles::uri_path(f))).collect::<String>();
-+                DRAGGED_OUT.with(|d| *d.borrow_mut() = Some((src, uris)));
++                DRAGGED_OUT.with(|d| *d.borrow_mut() = Some(DraggedOut { _src: src, uris, icon, _pool: pool }));
 +                return true;
 +            }
 +            PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. } => { HELD_DOWN.with(|h| h.borrow_mut().take()); }
@@ -213,7 +228,7 @@ index 0d9fe99..e3ba5f5 100644
          let outward = |b: &QuickBar, from: f64, now: f64| -> f32 { let d = (now - from) as f32; match b.edge.as_str() { "left" | "top" => d, _ => -d } };
          match kind {
              PointerEventKind::Enter { .. } => { b.on_it = true; }
-@@ -18814,6 +18862,10 @@ impl App {
+@@ -18814,6 +18877,10 @@ impl App {
              }
              PointerEventKind::Press { button: 0x110, .. } if b.tool_hits.iter().any(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3) => {
                  let th = b.tool_hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| h.4.clone());
@@ -224,7 +239,7 @@ index 0d9fe99..e3ba5f5 100644
                  if let Some(th) = th { self.quick_tool_press(qi, th); }
              }
              PointerEventKind::Press { button: 0x110, .. } => {
-@@ -18936,6 +18988,8 @@ impl App {
+@@ -18936,6 +19003,8 @@ impl App {
  
      /// the pointer gone from it: put away after its moment (unless pinned or back on it)
      fn quick_hide_later(&mut self, qi: usize) {
@@ -233,7 +248,7 @@ index 0d9fe99..e3ba5f5 100644
          let Some(b) = self.quick.get_mut(qi).and_then(|q| q.bar.as_mut()) else { return };
          if b.pinned { return; }
          b.turn += 1;
-@@ -19128,6 +19182,17 @@ impl App {
+@@ -19128,6 +19197,18 @@ impl App {
                      sk.save_view();
                  }
              }
@@ -244,6 +259,7 @@ index 0d9fe99..e3ba5f5 100644
 +                else if let Some(t) = quickfiles::qr() {
 +                    clips::copy("text/plain;charset=utf-8", &t);
 +                    quickfiles::say("The QR code is copied", &t);
++                    let t = t.lines().next().unwrap_or_default().to_string();
 +                    if t.starts_with("https://") || t.starts_with("http://") { quicksearch::open(&out, colours, &t); }
 +                }
 +            }
@@ -251,15 +267,15 @@ index 0d9fe99..e3ba5f5 100644
              Pad | Size => {}
          }
          self.draw_quick(qi);
-@@ -19204,6 +19269,7 @@ impl App {
+@@ -19204,6 +19285,7 @@ impl App {
          let k_open = b.open.now();
          if std::env::var_os("MONOLITH_BAR_DEBUG").is_some() { eprintln!("quick draw: out {k_out:.3} open {k_open:.3} in_frame {} size {:?}", self.in_frame, b.size); }
          // gone into the edge: let go of
-+        quickfiles::OUT.store(b.shown.goal() > 0.0, std::sync::atomic::Ordering::Relaxed);
++        if !quickfiles::OUT.swap(b.shown.goal() > 0.0, std::sync::atomic::Ordering::Relaxed) { quickfiles::anew(); }
          if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; return; }
          let vertical = b.edge == "left" || b.edge == "right";
          let (sw, sh) = (b.size.0 as f32, b.size.1 as f32);
-@@ -19314,7 +19380,7 @@ impl App {
+@@ -19314,7 +19396,7 @@ impl App {
                  let shift = |cb: (f32, f32, f32, f32), d: f32| if vertical { (cb.0, cb.1 + d, cb.2, cb.3) } else { (cb.0 + d, cb.1, cb.2, cb.3) };
                  let d = quicktools::Data { timer: self.timer, notes: &self.quick_notes, stats: &self.stats };
                  let mut draw_tool = |painter: &mut draw::Painter, pm: &mut tiny_skia::PixmapMut, t: &str, cb: (f32, f32, f32, f32), alpha: f32, hover: Option<&quicktools::Hit>| -> Vec<(f32, f32, f32, f32, quicktools::Hit)> {
@@ -268,7 +284,17 @@ index 0d9fe99..e3ba5f5 100644
                          quicktools::paint(painter, pm, sc as f32, t, (cb.0 + 4.0, cb.1 + 4.0, cb.2 - 8.0, cb.3 - 8.0), &self.quick_tools, &d, hover, alpha)
                      } else { quick::paint_placeholder(painter, pm, sc as f32, cb, t, alpha); Vec::new() }
                  };
-@@ -22662,16 +22728,16 @@ fn sleep_watch(tx: channel::Sender<()>, locked: std::sync::mpsc::Receiver<()>) {
+@@ -19426,7 +19508,8 @@ impl App {
+             }
+         }
+         // (the stopwatch running and showing: its hundredths move every frame)
+-        let ticking = b.expanded && spec.tools.get(b.tool).is_some_and(|t| t == "timer") && sw_shows;
++        let ticking = b.expanded && spec.tools.get(b.tool).is_some_and(|t| t == "timer") && sw_shows
++            || b.expanded && spec.tools.get(b.tool).is_some_and(|t| t == "files") && quickfiles::MOVING.load(std::sync::atomic::Ordering::Relaxed);
+         let moving = b.shown.moving() || b.open.moving() || b.drag.is_some() || b.sel.moving() || b.leaving.is_some() || b.cw.moving() || b.ch.moving() || ticking;
+         // (the pad held: it's drawn as the pointer moves, not on a clock)
+         if moving && !b.frame_asked { b.frame_asked = true; s.frame(&self.qh, FrameCallbackData(s.clone())); }
+@@ -22662,16 +22745,16 @@ fn sleep_watch(tx: channel::Sender<()>, locked: std::sync::mpsc::Receiver<()>) {
  // ── drag and drop: files from an app (text/uri-list) on the AppImages window, on a desktop
  // icon that takes them (the Trash, Home, a folder), or files and links on a Convert widget ──
  use smithay_client_toolkit::data_device_manager::{data_device::DataDeviceHandler, data_offer::{DataOfferHandler, DragOffer}};
@@ -288,7 +314,7 @@ index 0d9fe99..e3ba5f5 100644
      want.iter().copied().find(|m| offered.iter().any(|t| t == m))
  }
  
-@@ -22689,7 +22755,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
+@@ -22689,7 +22772,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
          DropTo::Trash if copy => (false, vec!["Only a move goes to the Trash".into()]),
          DropTo::Trash => if deskicons::to_trash(&files) { (true, Vec::new()) } else { (false, vec!["The Trash didn't take them".into()]) },
          DropTo::Into(dir) => { let bad = put_into(&files, &dir, copy); (bad.is_empty(), bad) }
@@ -297,7 +323,7 @@ index 0d9fe99..e3ba5f5 100644
      }
  }
  
-@@ -22789,6 +22855,7 @@ impl App {
+@@ -22789,6 +22872,7 @@ impl App {
      /// where files held over a surface would go
      fn drop_target(&self, surface: &wl_surface::WlSurface) -> Option<DropTo> {
          if self.appimg_win.as_ref().is_some_and(|w| w.p.layer.wl_surface() == surface && w.p.closing.is_none()) { return Some(DropTo::AppImages); }
@@ -305,7 +331,7 @@ index 0d9fe99..e3ba5f5 100644
          // (the Convert and Download menus)
          if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
          // (a Convert widget: each widget is its own surface)
-@@ -22796,6 +22863,36 @@ impl App {
+@@ -22796,6 +22880,36 @@ impl App {
          self.icon_drop_into(surface).map(|(_, to)| to)
      }
  
@@ -342,7 +368,7 @@ index 0d9fe99..e3ba5f5 100644
      /// files or links dropped on a Convert widget: made into the format it has picked
      fn convert_dropped(&mut self, item: &str, text: &str) {
          if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
-@@ -22808,10 +22905,23 @@ impl App {
+@@ -22808,10 +22922,23 @@ impl App {
  }
  
  impl DataDeviceHandler for App {
@@ -367,7 +393,7 @@ index 0d9fe99..e3ba5f5 100644
              // (copied, never moved: the originals stay where they are)
              Some(DropTo::Convert(item)) => {
                  let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
-@@ -22843,11 +22953,16 @@ impl DataDeviceHandler for App {
+@@ -22843,11 +22970,16 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -384,7 +410,7 @@ index 0d9fe99..e3ba5f5 100644
          let up = island::Spec::of(&prefs::load()).side != 0;
          let Some((t, out)) = self.bars.iter().find(|b| b.layer.wl_surface() == &offer.surface).and_then(|b| {
              let at = if up { y } else { x };
-@@ -22860,6 +22975,7 @@ impl DataDeviceHandler for App {
+@@ -22860,6 +22992,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -392,20 +418,22 @@ index 0d9fe99..e3ba5f5 100644
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let Some(to) = self.drop_target(&offer.surface) else { return };
          let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
-@@ -22916,11 +23032,30 @@ impl App {
+@@ -22916,11 +23049,32 @@ impl App {
      }
  }
  
 +thread_local! {
 +    /// a button that stands for files, held down: where, and the press it was
 +    static HELD_DOWN: std::cell::RefCell<Option<(f64, f64, quickfiles::Hit, u32)>> = const { std::cell::RefCell::new(None) };
-+    /// files being dragged out of Quick access, as the list the other app gets
-+    static DRAGGED_OUT: std::cell::RefCell<Option<(smithay_client_toolkit::data_device_manager::data_source::DragSource, String)>> = const { std::cell::RefCell::new(None) };
++    static DRAGGED_OUT: std::cell::RefCell<Option<DraggedOut>> = const { std::cell::RefCell::new(None) };
 +}
++/// files being dragged out of Quick access: `uris`, the list the other app gets; `icon`, what's under the pointer
++struct DraggedOut { _src: smithay_client_toolkit::data_device_manager::data_source::DragSource, uris: String, icon: wl_surface::WlSurface, _pool: Option<(SlotPool, smithay_client_toolkit::shm::slot::Buffer)> }
++impl Drop for DraggedOut { fn drop(&mut self) { self.icon.destroy(); } }
 +
 +impl smithay_client_toolkit::data_device_manager::data_source::DataSourceHandler for App {
 +    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: String, mut fd: smithay_client_toolkit::data_device_manager::WritePipe) {
-+        let Some(t) = DRAGGED_OUT.with(|d| d.borrow().as_ref().map(|d| d.1.clone())) else { return };
++        let Some(t) = DRAGGED_OUT.with(|d| d.borrow().as_ref().map(|d| d.uris.clone())) else { return };
 +        std::thread::spawn(move || { let _ = std::io::Write::write_all(&mut fd, t.as_bytes()); });
 +    }
 +    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) { DRAGGED_OUT.with(|d| d.borrow_mut().take()); self.quick_drag_gone(); }
@@ -607,10 +635,10 @@ index f35ee9f..8f63852 100644
  /// the curves joining it to the edge (Theme.islandEar): none when square or cut
 diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
 new file mode 100644
-index 0000000..ef3f615
+index 0000000..4f74c6a
 --- /dev/null
 +++ b/monolith/native/bar/src/quickfiles.rs
-@@ -0,0 +1,881 @@
+@@ -0,0 +1,1048 @@
 +//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
 +//! them; pick what to do and the result is saved beside the original. The work itself is a job of
 +//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
@@ -622,10 +650,10 @@ index 0000000..ef3f615
 +use std::sync::Mutex;
 +use std::sync::atomic::{AtomicBool, Ordering};
 +
-+use tiny_skia::PixmapMut;
++use tiny_skia::{Pixmap, PixmapMut};
 +
 +use crate::cc::glyph_f;
-+use crate::draw::Painter;
++use crate::draw::{self, Motion, Painter};
 +use crate::quicktools::{self as qt, Hit as H, Ink};
 +use crate::wconvert::{self as wc, Job, Kind, State as Js};
 +
@@ -663,8 +691,8 @@ index 0000000..ef3f615
 +#[derive(Clone, Debug, PartialEq)]
 +pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, /* one of the files held, opened */ See(usize), /* what's held, to be dragged out */ Held, /* where text is let go of */ Zone(Zone), /* (main.rs: the mini browser) */ Lens, /* what the picture's QR code says */ Qr, Phone, LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), Clear }
 +
-+struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, zone: Zone, qr: Option<String>, getting: bool, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
-+static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, zone: Zone::Search, qr: None, getting: false, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
++struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, zone: Zone, qr: Option<String>, /* a small picture of the one file held */ thumb: Option<Pixmap>, getting: bool, /* bytes of it here */ got: u64, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
++static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, zone: Zone::Search, qr: None, thumb: None, getting: false, got: 0, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
 +
 +/// the local files and folders in a drop or on the clipboard
 +fn parse(text: &str) -> Vec<PathBuf> {
@@ -684,13 +712,20 @@ index 0000000..ef3f615
 +    st.turn += 1;
 +    let turn = st.turn;
 +    (st.page, st.len, st.from, st.to, st.plan, st.undo) = (Page::Main, 0, 0, 0, Vec::new(), false);
-+    (st.files, st.getting, st.qr) = (files.clone(), false, None);
++    (st.files, st.getting, st.qr, st.thumb) = (files.clone(), false, None, None);
 +    drop(st);
 +    wc::changed();
 +    // (a clip's length, a folder's files, a picture's QR code: looked up on a thread)
 +    if let [f] = &files[..] {
 +        let f = f.clone();
 +        std::thread::spawn(move || {
++            if let Some(t) = thumb_of(&f) {
++                let mut st = wc::lock(&ST);
++                if st.turn != turn { return; }
++                st.thumb = Some(t);
++                drop(st);
++                wc::changed();
++            }
 +            let (mut len, mut plan, mut undo, mut qr) = (0, Vec::new(), false, None);
 +            if f.is_dir() {
 +                let mut n: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -706,12 +741,57 @@ index 0000000..ef3f615
 +    true
 +}
 +
++/// a picture or a clip small, its corners round (twice the size it's drawn at)
++const THUMB: u32 = 80;
++fn thumb_of(f: &Path) -> Option<Pixmap> {
++    let px = match kind(f) {
++        What::Is(Kind::Picture) => crate::wall::decode_for(&f.to_path_buf(), THUMB, THUMB)?,
++        What::Is(Kind::Video) => {
++            let o = crate::clips::which("ffmpeg").and_then(|_| Command::new("timeout").args(["10", "ffmpeg", "-nostdin", "-loglevel", "error", "-i"]).arg(f).args(["-map", "0:v:0", "-frames:v", "1", "-vf", "thumbnail=30,scale=160:-2", "-f", "image2pipe", "-c:v", "png", "-"]).output().ok())?;
++            Pixmap::decode_png(&o.stdout).ok()?
++        }
++        _ => return None,
++    };
++    let small = crate::wall::render_pixmap(&px, THUMB, THUMB)?;
++    let (mut out, side) = (Pixmap::new(THUMB, THUMB)?, THUMB as f32);
++    let paint = tiny_skia::Paint { shader: tiny_skia::Pattern::new(small.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, 1.0, tiny_skia::Transform::identity()), anti_alias: true, ..Default::default() };
++    out.fill_path(&crate::alttab::rounded(0.0, 0.0, side, side, 2.0 * crate::draw::theme_corner(40.0, 8.0).min(12.0))?, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
++    // (blue first, as the screen's own)
++    for p in out.data_mut().chunks_exact_mut(4) { p.swap(0, 2); }
++    Some(out)
++}
++fn put_thumb(pm: &mut PixmapMut, t: &Pixmap, x: f32, y: f32, side: f32, opacity: f32, s: f32) {
++    let k = side * s / t.width() as f32;
++    pm.draw_pixmap(0, 0, t.as_ref(), &tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, opacity, ..Default::default() }, tiny_skia::Transform::from_row(k, 0.0, 0.0, k, x * s, y * s), None);
++}
++
++/// what's under the pointer while files are dragged out of it: a name, and what it looks like
++pub const CHIP: (i32, i32) = (280, 64);
++pub fn chip(p: &mut Painter, pm: &mut PixmapMut, s: f32, files: &[PathBuf]) {
++    let ik = qt::ink(p);
++    let Some(f) = files.first() else { return };
++    // (off the pointer's own tip; solid, whatever the theme's panels are)
++    let (x, y, w, h) = (16.0, 16.0, CHIP.0 as f32 - 16.0, CHIP.1 as f32 - 16.0);
++    let mut solid = ik.container;
++    solid.set_alpha(1.0);
++    qt::rbox(pm, x, y, w, h, 8.0, solid, s);
++    let st = wc::lock(&ST);
++    match st.thumb.as_ref().filter(|_| files == &st.files[..]) {
++        Some(t) => put_thumb(pm, t, x + 6.0, y + 6.0, 36.0, 1.0, s),
++        None => glyph_f(p, pm, if files.len() > 1 { "inventory_2" } else { icon_of(f) }, x + 24.0, y + 24.0, 22.0, ik.accent, s, true),
++    }
++    let name = if files.len() == 1 { f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { format!("{} files", files.len()) };
++    let t = qt::cut(p, &name, 13.0, 5, w - 62.0, s);
++    p.text_k(pm, &t, (x + 50.0) * s, (y + h / 2.0) * s, 13.0 * s, ik.text, 5);
++}
++
 +/// what the QR code on a picture says
 +fn code_in(f: &Path) -> Option<String> {
 +    let o = Command::new("zbarimg").args(["-q", "--raw", "-Sdisable", "-Sqrcode.enable"]).arg(first(f)).stderr(std::process::Stdio::null()).output().ok()?;
 +    Some(String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|t| !t.is_empty())
 +}
 +pub fn qr() -> Option<String> { wc::lock(&ST).qr.clone() }
++
 +
 +/// a QR code of `text`, as a picture
 +pub fn code_of(text: &str) -> Result<PathBuf, String> {
@@ -773,7 +853,7 @@ index 0000000..ef3f615
 +    let mut st = wc::lock(&ST);
 +    st.turn += 1;
 +    let turn = st.turn;
-+    (st.page, st.getting) = (Page::Main, true);
++    (st.page, st.getting, st.got, st.qr, st.thumb) = (Page::Main, true, 0, None, None);
 +    st.files.clear();
 +    drop(st);
 +    wc::changed();
@@ -783,7 +863,18 @@ index 0000000..ef3f615
 +        let tmp = dir.join(format!(".monolith-link-{}-{turn}", std::process::id()));
 +        let (mut got, all) = (Vec::new(), links.len());
 +        for (url, stem) in links {
-+            let o = crate::net::curl().args(["-sSL", "--fail", "--globoff", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "900", "--speed-limit", "1000", "--speed-time", "20", "--max-filesize", "1G", "-w", "%{content_type}", "-o"]).arg(&tmp).arg("--").arg(url).output();
++            let o = crate::net::curl().args(["-sSL", "--fail", "--globoff", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "900", "--speed-limit", "1000", "--speed-time", "20", "--max-filesize", "1G", "-w", "%{content_type}", "-o"]).arg(&tmp).arg("--").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn();
++            // (how much is here is said; let go of meanwhile, it stops)
++            let o = o.and_then(|mut c| {
++                while c.try_wait()?.is_none() {
++                    std::thread::sleep(std::time::Duration::from_millis(100));
++                    let mut st = wc::lock(&ST);
++                    if st.turn != turn { drop(st); c.kill()?; break; }
++                    let n = size(&tmp);
++                    if n / 100_000 != st.got / 100_000 { st.got = n; drop(st); wc::changed(); }
++                }
++                c.wait_with_output()
++            });
 +            // (what the server says it is, not what the address does: a "png" may come as webp)
 +            let kind = o.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase()).unwrap_or_default();
 +            let ext = kind.split(';').next().and_then(|k| LINKED.iter().find(|p| p.1 == k.trim())).map(|p| p.0);
@@ -824,7 +915,7 @@ index 0000000..ef3f615
 +        Hit::Pin | Hit::Lens | Hit::Qr | Hit::Zone(_) => {}
 +        Hit::Held => if let [f] = &st.files[..] { crate::reap::bg(Command::new("xdg-open").arg(f).spawn()); }
 +        Hit::Phone => if let Some([p, a @ ..]) = phone() { crate::reap::bg(Command::new(p).args(a).args(&st.files).args(a.last().filter(|l| *l == "@@")).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()); }
-+        Hit::LetGo => { st.files.clear(); st.page = Page::Main; st.turn += 1; }
++        Hit::LetGo => { st.files.clear(); (st.page, st.getting, st.qr, st.thumb) = (Page::Main, false, None, None); st.turn += 1; }
 +        Hit::From(d) => st.from = st.from.saturating_add_signed(d).min(st.to.saturating_sub(1)),
 +        Hit::To(d) => st.to = st.to.saturating_add_signed(d).clamp(st.from + 1, st.len.max(st.from + 1)),
 +        Hit::Do(op) => {
@@ -844,7 +935,7 @@ index 0000000..ef3f615
 +            let t = wc::clipboard();
 +            match linked(&t) {
 +                Some(l) => fetch(l, || say("Couldn't get the file", "The link may have run out")),
-+                None => { take(&t); }
++                None => if !take(&t) { say("No files copied", "Copy some files or a link to one first"); }
 +            }
 +        }); }
 +        Hit::Stop(id) => { drop(st); wc::stop(id); return; }
@@ -874,7 +965,8 @@ index 0000000..ef3f615
 +        if !gif { add("fit_screen", "Make it fit", Hit::Go(Page::Fit)); }
 +        add("swap_horiz", "Convert", Hit::Go(Page::Convert));
 +        if !gif { add("ink_eraser", "Remove background", Hit::Do(Op::Cutout)); add("text_fields", "Get the text", Hit::Do(Op::Text)); }
-+        add("keep", "Pin on screen", Hit::Pin);
++        // (each is a window of its own)
++        if st.files.len() <= 10 { add("keep", "Pin on screen", Hit::Pin); }
 +        if one { add("crop", "Crop, draw", Hit::Crop); }
 +        add("picture_as_pdf", "To PDF", Hit::Do(Op::Pdf));
 +        if one { add("image_search", "Find it online", Hit::Lens); }
@@ -919,7 +1011,7 @@ index 0000000..ef3f615
 +        (Op::Compress, What::Is(Kind::Picture)) => {
 +            let to = match e.as_str() { "jpg" | "jpeg" => "jpg", "gif" => "gif", _ => "webp" };
 +            make(id, f, " (small)", to, |t| {
-+                if to == "gif" { wc::run(id, Command::new("magick").arg(f).args(["-coalesce", "-fuzz", "5%", "-layers", "optimize"]).arg(t), |_| {})?; } else { picture(id, f, t, 76, 100)?; }
++                if to == "gif" { wc::run(id, Command::new("magick").arg(f).args(["-coalesce", "-fuzz", "5%", "-layers", "optimize"]).arg(wc::magick_path(t)), |_| {})?; } else { picture(id, f, t, 76, 100)?; }
 +                smaller(f, t)
 +            })
 +        }
@@ -965,7 +1057,7 @@ index 0000000..ef3f615
 +            if c.iter().any(|x| (0..3).any(|k| x[k].abs_diff(c[0][k]) > 24)) { return crate::cutout::cut(id, f, t); }
 +            // (blue first, as `whole` reads it)
 +            let col = format!("rgb({},{},{})", c[0][2], c[0][1], c[0][0]);
-+            wc::run(id, Command::new("magick").arg(first(f)).args(["-auto-orient", "-bordercolor", &col, "-border", "1", "-alpha", "set", "-fuzz", "9%", "-fill", "none", "-draw", "alpha 0,0 floodfill", "-shave", "1x1"]).arg(t), |_| {})
++            wc::run(id, Command::new("magick").arg(first(f)).args(["-auto-orient", "-bordercolor", &col, "-border", "1", "-alpha", "set", "-fuzz", "9%", "-fill", "none", "-draw", "alpha 0,0 floodfill", "-shave", "1x1"]).arg(wc::magick_path(t)), |_| {})
 +        }),
 +        (Op::Text, k) => make(id, f, " (text)", "txt", |t| {
 +            let text = if k == What::Pdf {
@@ -984,14 +1076,14 @@ index 0000000..ef3f615
 +        }),
 +        (Op::Zip, _) => make_as(id, f, if files.len() == 1 { &job.name } else { "Archive" }, "zip", |t| wc::run(id, Command::new("7z").args(["a", "-tzip", "-spd", "-bso0", "-bsp0", "-y"]).arg(t).arg("--").args(files), |_| {})),
 +        (Op::Pdf, What::Pdf) => make_as(id, f, "Joined", "pdf", |t| wc::run(id, Command::new("pdfunite").args(files).arg(t), |_| {})),
-+        (Op::Pdf, _) => make(id, f, "", "pdf", |t| wc::run(id, Command::new("magick").args(files.iter().map(|f| first(f))).args(["-auto-orient", "-background", "white", "-alpha", "remove"]).arg(t), |_| {})),
++        (Op::Pdf, _) => make(id, f, "", "pdf", |t| wc::run(id, Command::new("magick").args(files.iter().map(|f| first(f))).args(["-auto-orient", "-background", "white", "-alpha", "remove"]).arg(wc::magick_path(t)), |_| {})),
 +        (Op::Organize, _) => organize(f, &journal_file()).map(|()| f.clone()),
 +        (Op::Undo, _) => undo(f, &journal_file()).map(|()| f.clone()),
 +    }
 +}
 +
 +/// the first picture of a file (one that moves has several)
-+fn first(f: &Path) -> OsString { let mut s = f.as_os_str().to_os_string(); s.push("[0]"); s }
++fn first(f: &Path) -> OsString { let mut s = wc::magick_path(f); s.push("[0]"); s }
 +fn smaller(from: &Path, to: &Path) -> Result<(), String> { if size(to) < size(from) { Ok(()) } else { Err("It's as small as it gets already".into()) } }
 +
 +/// a result made by `f` under a hidden name, then given its own beside `src`
@@ -1008,7 +1100,7 @@ index 0000000..ef3f615
 +}
 +
 +fn picture(id: u64, src: &Path, to: &Path, quality: u32, percent: u32) -> Result<(), String> {
-+    wc::run(id, Command::new("magick").arg(first(src)).args(["-auto-orient", "-resize", &format!("{percent}%"), "-quality", &quality.to_string()]).arg(to), |_| {})
++    wc::run(id, Command::new("magick").arg(first(src)).args(["-auto-orient", "-resize", &format!("{percent}%"), "-quality", &quality.to_string()]).arg(wc::magick_path(to)), |_| {})
 +}
 +
 +/// at most `side` px on its shorter side, both even (H.264 takes nothing else)
@@ -1146,9 +1238,9 @@ index 0000000..ef3f615
 +        Js::Done(_) if op == Some(Op::Undo) => ("Files are back".into(), j.name.clone()),
 +        Js::Done(p) if op == Some(Op::Text) => ("Text copied and saved".into(), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
 +        Js::Done(p) => {
-+            let same = files.first().and_then(|f| f.parent()) == p.parent();
++            let away = if files.first().and_then(|f| f.parent()) == p.parent() { "" } else { " · in Downloads" };
 +            let (a, b) = (files.iter().filter(|f| f.is_file()).map(|f| size(f)).sum::<u64>(), size(p));
-+            (if same { "Saved to the same folder" } else { "Saved to Downloads" }.into(), if a > 0 { format!("{} to {}", bytes(a), bytes(b)) } else { bytes(b) })
++            (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), if a > 0 { format!("{} to {}{away}", bytes(a), bytes(b)) } else { bytes(b) + away })
 +        }
 +        Js::Failed(e) => (e.clone(), j.name.clone()),
 +        Js::Stopped => ("Stopped".into(), j.name.clone()),
@@ -1166,33 +1258,70 @@ index 0000000..ef3f615
 +
 +type Hits = Vec<(f32, f32, f32, f32, H)>;
 +
++/// something on it moves: another frame is wanted
++pub static MOVING: AtomicBool = AtomicBool::new(false);
++/// what moves on it. `scene`: what it shows; another one, and all on it comes in anew
++struct Moves { m: Motion, scene: usize, shows: (u64, Option<std::mem::Discriminant<Page>>, usize, bool, bool), since: std::time::Instant }
++thread_local! { static MO: std::cell::RefCell<Moves> = std::cell::RefCell::new(Moves { m: Motion::default(), scene: 0, shows: (0, None, 0, false, false), since: std::time::Instant::now() }); }
++fn mo<R>(f: impl FnOnce(&mut Moves) -> R) -> R { MO.with(|m| f(&mut m.borrow_mut())) }
++/// the bar comes out: all on it comes in again
++pub fn anew() { mo(|m| { m.scene += 1; m.m.clear(); }); }
++/// the `i`th of `kind` coming in, each a moment after the one before: 0 to 1
++fn come(kind: &str, i: usize) -> f32 { mo(|m| { let id = draw::mid(kind, m.scene * 1000 + i); m.m.arrive(id, 0.0, 1.0, i as f32 * 20.0, 260.0, draw::OUT_CUBIC) }) }
++/// how lit what `hit` stands for is: 0 to 1
++fn lit(hit: &Hit, on: bool) -> f32 { mo(|m| m.m.follow(draw::mid(&format!("{hit:?}"), 0), if on { 1.0 } else { 0.0 }, 150.0, draw::STANDARD)) }
++/// a value on its way to `goal`
++fn glide(kind: &str, i: usize, goal: f32) -> f32 { mo(|m| m.m.to(draw::mid(kind, i), goal, 260.0, draw::OUT_CUBIC)) }
++/// seconds, for what goes round for as long as it's there (None: animations are off)
++fn ticking() -> Option<f32> { mo(|m| (draw::animations_on() && !m.m.instant).then(|| { m.m.moving = true; m.since.elapsed().as_secs_f32() })) }
++/// the colours, this solid
++fn faint(ik: &Ink, k: f32) -> Ink {
++    let f = |mut c: tiny_skia::Color| { c.set_alpha((c.alpha() * k).clamp(0.0, 1.0)); c };
++    Ink { text: f(ik.text), sub: f(ik.sub), accent: f(ik.accent), on_accent: f(ik.on_accent), container: f(ik.container), high: f(ik.high), control: f(ik.control), acc_box: f(ik.acc_box), on_acc_box: f(ik.on_acc_box) }
++}
++
 +pub fn paint(p: &mut Painter, pm: &mut PixmapMut, s: f32, (x, y, w, h): (f32, f32, f32, f32), hover: Option<&H>, hits: &mut Hits) {
++    paint_moving(p, pm, s, (x, y, w, h), hover, hits);
++    MOVING.store(mo(|m| m.m.moving), Ordering::Relaxed);
++}
++fn paint_moving(p: &mut Painter, pm: &mut PixmapMut, s: f32, (x, y, w, h): (f32, f32, f32, f32), hover: Option<&H>, hits: &mut Hits) {
 +    let ik = qt::ink(p);
 +    let st = wc::lock(&ST);
++    mo(|m| {
++        m.m.begin();
++        let page = if let Page::All(n) = st.page { n } else { 0 };
++        let shows = (if st.files.is_empty() { 0 } else { st.turn }, Some(std::mem::discriminant(&st.page)), page, st.over, st.words);
++        if m.shows != shows { m.shows = shows; m.scene += 1; }
++    });
 +    qt::title(p, pm, x, y + 4.0, "Files", &ik, s);
 +    let mut cy = y + 40.0;
++    if st.over && st.words {
++        // (text: what's done with it, by where it's let go of)
++        let bh = ((y + h - cy - 24.0) / 3.0).clamp(70.0, 140.0);
++        for (z, icon, name) in [(Zone::Search, "search", "Search, or get a linked file"), (Zone::Translate, "translate", "Translate"), (Zone::Qr, "qr_code_scanner", "Make a QR code")] {
++            let k = come("zone", z as usize * 2);
++            card(p, pm, (x, cy + (1.0 - k) * 18.0, w, bh), icon, name, lit(&Hit::Zone(z), st.zone == z), &faint(&ik, k), s);
++            hits.push((x, cy, w, bh, H::Files(Hit::Zone(z))));
++            cy += bh + 12.0;
++        }
++        return;
++    }
 +    if st.files.is_empty() || st.over {
 +        let ph = 190.0;
-+        let lit = st.over && (!st.words || st.zone == Zone::Search);
-+        qt::rbox(pm, x, cy, w, ph, 8.0, if lit { ik.acc_box } else { ik.high }, s);
-+        let fg = if lit { ik.on_acc_box } else { ik.text };
-+        glyph_f(p, pm, if st.over && st.words { "search" } else { "upload_file" }, x + w / 2.0, cy + 56.0, 40.0, if lit { fg } else { ik.accent }, s, false);
-+        mid(p, pm, if st.over && st.words { "Search, or get a linked file" } else if st.over { "Let go" } else if st.getting { "Getting the file…" } else { "Drop files, or text to search" }, x + w / 2.0, cy + 100.0, 14.0, fg, s);
-+        if !st.over && !st.getting { put(p, pm, (x + w / 2.0 - 100.0, cy + 130.0, 200.0, 36.0), "content_paste", "Paste copied files", false, Hit::Paste, hover, &ik, s, hits); }
-+        cy += ph + 14.0;
-+        // (text: what else can be done with it, by where it's let go of)
-+        if st.over && st.words {
-+            for (z, icon, name) in [(Zone::Translate, "translate", "Translate"), (Zone::Qr, "qr_code_scanner", "Make a QR code")] {
-+                let (bh, on) = ((y + h - cy - 14.0).clamp(80.0, 130.0), st.zone == z);
-+                qt::rbox(pm, x, cy, w, bh, 8.0, if on { ik.acc_box } else { ik.high }, s);
-+                let fg = if on { ik.on_acc_box } else { ik.text };
-+                glyph_f(p, pm, icon, x + w / 2.0, cy + bh / 2.0 - 16.0, 32.0, if on { fg } else { ik.accent }, s, false);
-+                mid(p, pm, name, x + w / 2.0, cy + bh / 2.0 + 20.0, 14.0, fg, s);
-+                hits.push((x, cy, w, bh, H::Files(Hit::Zone(z))));
-+                cy += bh + 14.0;
-+            }
-+            return;
++        if st.over { let k = come("let go", 0); card(p, pm, (x, cy, w, ph), "upload_file", "Let go", k, &ik, s); }
++        else {
++            let k = come("empty", 0);
++            let ik = faint(&ik, k);
++            qt::rbox(pm, x, cy, w, ph, 8.0, ik.high, s);
++            // (the arrow goes down again and again while the file comes)
++            let bob = if st.getting { ticking().map_or(0.0, |t| (t * 4.0).sin() * 4.0) } else { (1.0 - k) * 14.0 };
++            glyph_f(p, pm, if st.getting { "download" } else { "upload_file" }, x + w / 2.0, cy + 52.0 + bob, 40.0, ik.accent, s, false);
++            let t = if !st.getting { "Drop files, text or a link".to_string() } else if st.got > 0 { format!("Getting the file… {}", bytes(st.got)) } else { "Getting the file…".into() };
++            mid(p, pm, &t, x + w / 2.0, cy + 98.0, 14.0, ik.text, s);
++            let (icon, name, hit) = if st.getting { ("close", "Cancel", Hit::LetGo) } else { ("content_paste", "Paste copied files", Hit::Paste) };
++            put(p, pm, (x + w / 2.0 - 100.0, cy + 130.0, 200.0, 36.0), icon, name, false, hit, hover, &ik, s, hits);
 +        }
++        cy += ph + 14.0;
 +    } else {
 +        // what's held
 +        let f = &st.files[0];
@@ -1200,12 +1329,18 @@ index 0000000..ef3f615
 +        let sub = if st.files.len() == 1 && f.is_dir() { "Folder".to_string() } else { bytes(st.files.iter().filter(|f| f.is_file()).map(|f| size(f)).sum()) };
 +        let many = st.files.len() > 1;
 +        let icon = if many { "inventory_2" } else { icon_of(f) };
-+        qt::rbox(pm, x, cy, w, 56.0, 4.0, ik.high, s);
-+        glyph_f(p, pm, icon, x + 28.0, cy + 28.0, 26.0, ik.accent, s, true);
++        let on = lit(&Hit::Held, hover == Some(&H::Files(Hit::Held)));
++        qt::rbox(pm, x, cy, w, 56.0, 4.0, draw::lerp(ik.high, ik.control, on), s);
++        let hit = H::Files(Hit::Held);
++        let sub = if hover == Some(&hit) { if many { "Drag them out".to_string() } else { "Drag it out, or click to open".into() } } else { sub };
++        // (the picture takes the icon's place once it's read)
++        let k = if st.thumb.is_some() { mo(|m| m.m.arrive(draw::mid("thumb", st.turn as usize), 0.0, 1.0, 0.0, 280.0, draw::OUT_CUBIC)) } else { 0.0 };
++        if k < 1.0 { glyph_f(p, pm, icon, x + 28.0, cy + 28.0, 26.0, faint(&ik, 1.0 - k).accent, s, true); }
++        if let Some(t) = &st.thumb { let side = 40.0 * (0.8 + 0.2 * k); put_thumb(pm, t, x + 28.0 - side / 2.0, cy + 28.0 - side / 2.0, side, k, s); }
 +        let t = qt::cut(p, &name, 14.0, 5, w - if many { 220.0 } else { 110.0 }, s);
 +        p.text_k(pm, &t, (x + 54.0) * s, (cy + 19.0) * s, 14.0 * s, ik.text, 5);
 +        p.text_k(pm, &sub, (x + 54.0) * s, (cy + 38.0) * s, 12.0 * s, ik.sub, 0);
-+        hits.push((x, cy, w, 56.0, H::Files(Hit::Held)));
++        hits.push((x, cy, w, 56.0, hit));
 +        round(p, pm, x + w - 44.0, cy + 12.0, "close", Hit::LetGo, hover, &ik, s, hits);
 +        if many { put(p, pm, (x + w - 160.0, cy + 11.0, 110.0, 34.0), "list", "View all", false, Hit::Go(if matches!(st.page, Page::All(_)) { Page::Main } else { Page::All(0) }), hover, &ik, s, hits); }
 +        cy += 68.0;
@@ -1213,9 +1348,12 @@ index 0000000..ef3f615
 +            Page::Main => tiles(p, pm, (x, cy, w), &actions(&st), hover, &ik, s, hits),
 +            page => {
 +                let name = match page { Page::Fit => "Make it fit", Page::Convert => "Convert to", Page::Cut => "Trim", Page::All(_) => "All files", _ => "Organize" };
++                // (another page: in from the side)
++                let k = come("page", 0);
++                let ik = faint(&ik, k);
 +                round(p, pm, x, cy, "arrow_back", Hit::Go(Page::Main), hover, &ik, s, hits);
-+                p.text_k(pm, name, (x + 42.0) * s, (cy + 16.0) * s, 14.0 * s, ik.text, 5);
-+                sub_page(p, pm, (x, cy + 42.0, w), &st, hover, &ik, s, hits)
++                p.text_k(pm, name, (x + 42.0 + (1.0 - k) * 18.0) * s, (cy + 16.0) * s, 14.0 * s, ik.text, 5);
++                sub_page(p, pm, (x, cy + 42.0 + (1.0 - k) * 14.0, w), &st, hover, &ik, s, hits)
 +            }
 +        } + 10.0;
 +    }
@@ -1224,29 +1362,57 @@ index 0000000..ef3f615
 +    // the jobs, newest first, as many as there's room for
 +    let jobs = wc::list(LIST);
 +    if jobs.is_empty() || cy + 80.0 > y + h { return; }
++    let cy0 = cy;
++    cy = glide("results", 0, cy);
 +    p.text_k(pm, "Results", x * s, (cy + 14.0) * s, 12.5 * s, ik.sub, 5);
 +    if wc::any_finished(&jobs) { round(p, pm, x + w - 32.0, cy - 2.0, "delete_sweep", Hit::Clear, hover, &ik, s, hits); }
-+    cy += 34.0;
-+    for j in &jobs {
-+        if cy + 50.0 > y + h { break; }
++    for (i, j) in jobs.iter().enumerate() {
++        let goal = cy0 + 34.0 + i as f32 * 54.0;
++        if goal + 50.0 > y + h { break; }
++        // (a new one comes in on top, the others make room for it)
++        let id = j.id as usize;
++        let k = mo(|m| m.m.arrive(draw::mid("job", id), 0.0, 1.0, 0.0, 280.0, draw::OUT_CUBIC));
++        cy = glide("job at", id, goal).min(y + h - 50.0) - (1.0 - k) * 14.0;
++        let ik = faint(&ik, k);
 +        let done = matches!(j.state, Js::Done(_));
 +        let hit = H::Files(Hit::Open(j.id));
-+        qt::rbox(pm, x, cy, w, 48.0, 4.0, if done && hover == Some(&hit) { ik.control } else { ik.container }, s);
-+        let (mx, my) = (x + 25.0, cy + 24.0);
++        qt::rbox(pm, x, cy, w, 48.0, 4.0, draw::lerp(ik.container, ik.control, lit(&Hit::Open(j.id), done && hover == Some(&hit))), s);
++        let (mut mx, my) = (x + 25.0, cy + 24.0);
++        // (over: its mark pops up, or shakes its head)
++        let over = if matches!(j.state, Js::Done(_) | Js::Failed(_)) { mo(|m| m.m.arrive(draw::mid("job over", id), 0.0, 1.0, 0.0, 420.0, if done { draw::OUT_BACK_BIG } else { draw::OUT_CUBIC })) } else { 0.0 };
++        if !done { mx += (over * std::f32::consts::TAU * 2.0).sin() * (1.0 - over) * 5.0; }
 +        match &j.state {
-+            Js::Working(at, _) => qt::ring(pm, mx, my, 10.0, 3.0, at.unwrap_or(0.25), ik.accent, ik.control, s),
++            Js::Working(Some(at), _) => qt::ring(pm, mx, my, 10.0, 3.0, glide("job ring", id, *at), ik.accent, ik.control, s),
++            // (how far isn't known: it goes round)
++            Js::Working(None, _) => { let t = ticking(); qt::ring_from(pm, mx, my, 10.0, 3.0, t.map_or(0.0, |t| (t * 0.9).fract()), t.map_or(0.25, |t| 0.3 + 0.18 * (t * 2.6).sin()), ik.accent, ik.control, s) }
 +            Js::Waiting => glyph_f(p, pm, "schedule", mx, my, 22.0, ik.sub, s, false),
-+            Js::Done(_) => glyph_f(p, pm, "check_circle", mx, my, 22.0, ik.accent, s, false),
++            Js::Done(_) => glyph_f(p, pm, "check_circle", mx, my, 22.0 * (0.4 + 0.6 * over).max(0.1), ik.accent, s, false),
 +            _ => glyph_f(p, pm, "error", mx, my, 22.0, ik.sub, s, false),
 +        }
-+        let (a, b) = said(j);
-+        let (a, b) = (qt::cut(p, &a, 13.0, 5, w - 100.0, s), qt::cut(p, &b, 12.0, 0, w - 100.0, s));
++        let (a, mut b) = said(j);
++        let mut a = a;
++        // (why it failed is said whole, on both lines, before what it was)
++        if matches!(j.state, Js::Failed(_)) {
++            let words: Vec<&str> = a.split_whitespace().collect();
++            let n = (1..=words.len()).rev().find(|n| qt::text_w(p, &words[..*n].join(" "), 13.0, 5, s) <= w - 62.0).unwrap_or(words.len());
++            if n < words.len() { (a, b) = (words[..n].join(" "), words[n..].join(" ")); }
++        }
++        if done && hover == Some(&hit) { b = "Drag it out, or click for the folder".into(); }
++        let room = w - if matches!(j.state, Js::Failed(_) | Js::Stopped) { 58.0 } else { 100.0 };
++        let (a, b) = (qt::cut(p, &a, 13.0, 5, room, s), qt::cut(p, &b, 12.0, 0, room, s));
 +        p.text_k(pm, &a, (x + 48.0) * s, (cy + 16.0) * s, 13.0 * s, ik.text, 5);
 +        p.text_k(pm, &b, (x + 48.0) * s, (cy + 34.0) * s, 12.0 * s, ik.sub, 0);
 +        if done { hits.push((x, cy, w, 48.0, hit)); glyph_f(p, pm, "folder_open", x + w - 24.0, my, 19.0, ik.sub, s, false); }
 +        if matches!(j.state, Js::Waiting | Js::Working(..)) { round(p, pm, x + w - 40.0, cy + 8.0, "close", Hit::Stop(j.id), hover, &ik, s, hits); }
-+        cy += 54.0;
 +    }
++}
++
++/// a place to let go of things on, as large as `b`
++#[allow(clippy::too_many_arguments)]
++fn card(p: &mut Painter, pm: &mut PixmapMut, (x, y, w, h): (f32, f32, f32, f32), icon: &str, name: &str, lit: f32, ik: &Ink, s: f32) {
++    qt::rbox(pm, x, y, w, h, 8.0, draw::lerp(ik.high, ik.acc_box, lit), s);
++    glyph_f(p, pm, icon, x + w / 2.0, y + h / 2.0 - 16.0 - 3.0 * lit, 34.0 + 6.0 * lit, draw::lerp(ik.accent, ik.on_acc_box, lit), s, false);
++    mid(p, pm, name, x + w / 2.0, y + h / 2.0 + 22.0, 14.0, draw::lerp(ik.text, ik.on_acc_box, lit), s);
 +}
 +
 +fn icon_of(f: &Path) -> &'static str {
@@ -1257,15 +1423,20 @@ index 0000000..ef3f615
 +
 +#[allow(clippy::too_many_arguments)]
 +fn put(p: &mut Painter, pm: &mut PixmapMut, b: (f32, f32, f32, f32), icon: &str, label: &str, main: bool, hit: Hit, hover: Option<&H>, ik: &Ink, s: f32, hits: &mut Hits) {
++    let on = lit(&hit, matches!(hover, Some(H::Files(h)) if *h == hit));
 +    let hit = H::Files(hit);
-+    qt::button(p, pm, b.0, b.1, b.2, b.3, icon, label, main, hover == Some(&hit), ik, s);
++    let mut ik = faint(ik, 1.0);
++    ik.high = draw::lerp(ik.high, ik.control, on);
++    ik.accent.set_alpha(ik.accent.alpha() * (1.0 - 0.15 * on));
++    qt::button(p, pm, b.0, b.1, b.2, b.3, icon, label, main, false, &ik, s);
 +    hits.push((b.0, b.1, b.2, b.3, hit));
 +}
 +
 +#[allow(clippy::too_many_arguments)]
 +fn round(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, icon: &str, hit: Hit, hover: Option<&H>, ik: &Ink, s: f32, hits: &mut Hits) {
++    let on = lit(&hit, matches!(hover, Some(H::Files(h)) if *h == hit));
 +    let hit = H::Files(hit);
-+    if hover == Some(&hit) { qt::rbox(pm, x, y, 32.0, 32.0, 0.0, ik.control, s); }
++    if on > 0.0 { let side = 32.0 * (0.7 + 0.3 * on); qt::rbox(pm, x + 16.0 - side / 2.0, y + 16.0 - side / 2.0, side, side, 0.0, faint(ik, on).control, s); }
 +    glyph_f(p, pm, icon, x + 16.0, y + 16.0, 19.0, ik.sub, s, false);
 +    hits.push((x, y, 32.0, 32.0, hit));
 +}
@@ -1275,10 +1446,13 @@ index 0000000..ef3f615
 +fn tiles(p: &mut Painter, pm: &mut PixmapMut, (x, y, w): (f32, f32, f32), l: &[(&str, &str, Hit)], hover: Option<&H>, ik: &Ink, s: f32, hits: &mut Hits) -> f32 {
 +    let tw = (w - 8.0) / 2.0;
 +    for (i, (icon, name, hit)) in l.iter().enumerate() {
-+        let (tx, ty) = (x + (i % 2) as f32 * (tw + 8.0), y + (i / 2) as f32 * 52.0);
++        let k = come("tile", i);
++        let ik = &faint(ik, k);
++        let (tx, ty) = (x + (i % 2) as f32 * (tw + 8.0), y + (i / 2) as f32 * 52.0 + (1.0 - k) * 16.0);
++        let on = lit(hit, matches!(hover, Some(H::Files(h)) if h == hit));
 +        let hit = H::Files(hit.clone());
-+        qt::rbox(pm, tx, ty, tw, 44.0, 4.0, if hover == Some(&hit) { ik.control } else { ik.high }, s);
-+        glyph_f(p, pm, icon, tx + 24.0, ty + 22.0, 21.0, ik.accent, s, false);
++        qt::rbox(pm, tx, ty, tw, 44.0, 4.0, draw::lerp(ik.high, ik.control, on), s);
++        glyph_f(p, pm, icon, tx + 24.0, ty + 22.0, 21.0 + 2.5 * on, ik.accent, s, false);
 +        let t = qt::cut(p, name, 13.0, 0, tw - 52.0, s);
 +        p.text_k(pm, &t, (tx + 44.0) * s, (ty + 22.0) * s, 13.0 * s, ik.text, 0);
 +        hits.push((tx, ty, tw, 44.0, hit));
@@ -1299,7 +1473,7 @@ index 0000000..ef3f615
 +        Page::Cut => {
 +            // (the piece kept, in the whole)
 +            qt::rbox(pm, x, y, w, 8.0, 0.0, ik.control, s);
-+            let (a, b) = (st.from as f32 / st.len.max(1) as f32, st.to as f32 / st.len.max(1) as f32);
++            let (a, b) = (glide("cut from", st.turn as usize, st.from as f32 / st.len.max(1) as f32), glide("cut to", st.turn as usize, st.to as f32 / st.len.max(1) as f32));
 +            qt::rbox(pm, x + w * a, y, (w * (b - a)).max(8.0), 8.0, 0.0, ik.accent, s);
 +            for (k, (name, at)) in [("Start", st.from), ("End", st.to)].into_iter().enumerate() {
 +                let ry = y + 20.0 + k as f32 * 40.0;
@@ -1318,7 +1492,10 @@ index 0000000..ef3f615
 +            let mut cy = y;
 +            for (i, f) in st.files.iter().enumerate().skip(from).take(ROWS) {
 +                let hit = H::Files(Hit::See(i));
-+                if hover == Some(&hit) { qt::rbox(pm, x, cy, w, 34.0, 4.0, ik.high, s); }
++                let k = come("row", i - from);
++                let (ik, x) = (&faint(ik, k), x + (1.0 - k) * 16.0);
++                let on = lit(&Hit::See(i), hover == Some(&hit));
++                if on > 0.0 { qt::rbox(pm, x, cy, w, 34.0, 4.0, faint(ik, on).high, s); }
 +                glyph_f(p, pm, icon_of(f), x + 18.0, cy + 17.0, 18.0, ik.accent, s, false);
 +                let of = if f.is_dir() { "Folder".to_string() } else { bytes(size(f)) };
 +                let ow = qt::text_w(p, &of, 12.0, 0, s);
@@ -1401,6 +1578,23 @@ index 0000000..ef3f615
 +        assert_eq!(code_in(&d.join("a.png")), None);
 +        let _ = std::fs::remove_dir_all(&d);
 +    }
++    /// names ImageMagick would read as something else
++    #[test]
++    fn a_percent_in_a_name() {
++        if !have("magick") { return; }
++        let d = scratch("odd").join("100% %d");
++        std::fs::create_dir(&d).unwrap();
++        let f = d.join("a %03d%.png");
++        std::fs::copy({ let n = d.parent().unwrap().join("n.png"); made(&["magick", "-size", "60x40", "xc:white", "-fill", "red", "-draw", "circle 30,20 30,5"], &n); n }, &f).unwrap();
++        assert_eq!(job(9621, &[f.clone()], Op::Cutout).unwrap(), d.join("a %03d% (no background).png"));
++        assert_eq!(job(9622, &[f.clone()], Op::Pdf).unwrap(), d.join("a %03d%.pdf"));
++        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
++        let t = thumb_of(&f).unwrap();
++        // (blue first: the red circle in the middle; a corner is cut)
++        let px = t.pixel(40, 40).unwrap();
++        assert!(px.blue() > 200 && px.red() < 60 && t.pixel(0, 0).unwrap().alpha() < 255, "{px:?}");
++        let _ = std::fs::remove_dir_all(d.parent().unwrap());
++    }
 +    #[test]
 +    fn links_to_files_are_told_from_other_text() {
 +        let one = |t: &str| linked(t).map(|l| l[0].1.clone());
@@ -1462,6 +1656,7 @@ index 0000000..ef3f615
 +    /// each page as drawn, nothing outside its room ($FILES_SHOTS: a folder the pictures are kept in)
 +    #[test]
 +    fn as_drawn() {
++        mo(|m| m.m.instant = true);
 +        let d = scratch("draw");
 +        for n in ["Holiday clip.mp4", "cat.png"] { std::fs::write(d.join(n), vec![0u8; 3_870_000]).unwrap(); }
 +        let mut p = Painter::new();
@@ -1494,10 +1689,10 @@ index 0000000..ef3f615
 +}
 diff --git a/monolith/native/bar/src/quicksearch.py b/monolith/native/bar/src/quicksearch.py
 new file mode 100644
-index 0000000..0667875
+index 0000000..b47453f
 --- /dev/null
 +++ b/monolith/native/bar/src/quicksearch.py
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,269 @@
 +# Quick access's mini browser: what was dragged to the edge, searched for in a small window there
 +# (arguments: SCREEN BACKGROUND BOX TEXT ACCENT. What to look for comes on stdin, up to its end: started while
 +# something is still dragged, it's ready by the time it's let go. Nothing came: it ends, never seen.
@@ -1527,7 +1722,7 @@ index 0000000..0667875
 +# (light unless told, whatever the system says)
 +DARK = {"duckduckgo": "&kae=d"}
 +# (Google mostly sends a light page whatever it's told: turned dark here, pictures as they were)
-+NIGHT = """if (location.hostname.split(".").includes("google")) {
++NIGHT = """if (/^(www\\.|images\\.|translate\\.|lens\\.|consent\\.)?google\\.[a-z.]+$/.test(location.hostname)) {
 +    const s = document.createElement("style")
 +    s.textContent = `html { background: #fff; filter: invert(.88) hue-rotate(180deg) }
 +        img, video, canvas, iframe, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) }
@@ -1630,8 +1825,15 @@ index 0000000..0667875
 +        css = Gtk.CssProvider()
 +        css.load_from_string(f"""
 +            window {{ background: transparent; }}
-+            .card {{ background: {bg}; color: {text}; border-radius: 18px; padding: 10px; animation: out 180ms ease-out; }}
-+            @keyframes out {{ from {{ opacity: 0; transform: translateX(40px); }} }}
++            .card {{ background: {bg}; color: {text}; border-radius: 18px; padding: 10px; animation: in 260ms cubic-bezier(0.2, 0.9, 0.3, 1); }}
++            @keyframes in {{ from {{ opacity: 0; transform: translateX(60px) scale(0.96); }} }}
++            .card.leaving {{ animation: out 160ms cubic-bezier(0.4, 0, 1, 1) forwards; }}
++            @keyframes out {{ to {{ opacity: 0; transform: translateX(60px) scale(0.96); }} }}
++            .card button, .card entry, .grip {{ transition: 160ms ease-out; }}
++            .card button:active {{ transform: scale(0.88); }}
++            .card entry:focus-within {{ box-shadow: 0 0 0 2px alpha({accent}, 0.6); }}
++            .grip:hover, .top:active .grip {{ background: alpha({text}, 0.6); min-width: 56px; }}
++            .card progressbar {{ transition: opacity 300ms ease-out; }} .card progressbar.done {{ opacity: 0; }}
 +            .card entry {{ background: {box}; color: {text}; border: none; box-shadow: none; outline: none; border-radius: 12px; min-height: 36px; padding: 0 12px; }}
 +            .card button {{ background: transparent; color: {text}; border: none; box-shadow: none; border-radius: 12px; min-width: 36px; min-height: 36px; padding: 0; }}
 +            .card button:hover {{ background: {box}; }}
@@ -1682,7 +1884,12 @@ index 0000000..0667875
 +        head = Gtk.Box(spacing=6)
 +        for x in back, self.entry, button("web-browser", "Open in your browser", real), button("window-close", "Close", w.close): head.append(x)
 +        bar = Gtk.ProgressBar()
-+        v.connect("notify::estimated-load-progress", lambda *_: bar.set_fraction(v.get_estimated_load_progress() % 1))
++        def loaded(*_):
++            n = v.get_estimated_load_progress()
++            bar.set_fraction(n)
++            bar.remove_css_class("done") if v.is_loading() and n < 1 else bar.add_css_class("done")
++        v.connect("notify::estimated-load-progress", loaded)
++        v.connect("notify::is-loading", loaded)
 +        v.connect("load-changed", lambda *_: back.set_sensitive(v.can_go_back()))
 +        v.connect("load-changed", lambda *_: self.light_up(v.get_uri()))
 +        def spoken(*_):
@@ -1693,12 +1900,18 @@ index 0000000..0667875
 +            except OSError: pass
 +        v.connect("notify::uri", spoken)
 +        card = Gtk.Box(orientation=1, spacing=6, css_classes=["card"])
-+        top = Gtk.Box(orientation=1, spacing=8)
++        top = Gtk.Box(orientation=1, spacing=8, css_classes=["top"])
 +        for x in Gtk.Box(halign=Gtk.Align.CENTER, css_classes=["grip"]), head: top.append(x)
 +        top.set_cursor_from_name("grab")
 +        for x in top if over else Gtk.WindowHandle(child=top), bar, v: card.append(x)
 +        if over: self.movable(card, v, cw, ch, room)
 +        else: w.set_child(card)
++        def leave(*_):
++            if card.has_css_class("leaving") or not Gtk.Settings.get_default().get_property("gtk-enable-animations"): return False
++            card.add_css_class("leaving")
++            GLib.timeout_add(160, w.destroy)
++            return True
++        w.connect("close-request", leave)
 +        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
 +        keys.connect("key-pressed", lambda _, k, *a: k == Gdk.KEY_Escape and (w.close() or True))
 +        w.add_controller(keys)
@@ -1751,7 +1964,7 @@ index 0000000..0667875
 +    elif q.strip(): Gio.AppInfo.launch_default_for_uri(address(q, engine(), False), None)
 diff --git a/monolith/native/bar/src/quicksearch.rs b/monolith/native/bar/src/quicksearch.rs
 new file mode 100644
-index 0000000..8a4b436
+index 0000000..df4de8b
 --- /dev/null
 +++ b/monolith/native/bar/src/quicksearch.rs
 @@ -0,0 +1,74 @@
@@ -1812,7 +2025,7 @@ index 0000000..8a4b436
 +    let c = c.map_or_else(|| start(output, colours), |(_, c)| Ok(c));
 +    std::thread::spawn(move || {
 +        let out = c.and_then(|mut c| { if let Some(mut i) = c.stdin.take() { i.write_all(what.as_bytes())?; } c.wait_with_output() });
-+        let why = match out { Ok(o) if o.status.success() => return, Ok(o) => String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or_default().to_string(), Err(e) => e.to_string() };
++        let why = match out { Ok(o) if o.status.success() || o.status.code().is_none() => return, Ok(o) => String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or_default().to_string(), Err(e) => e.to_string() };
 +        eprintln!("quick search: {why}");
 +        crate::reap::bg(Command::new("notify-send").args(["-a", "Monolith", "--", "The mini browser didn't open", "It needs Python with PyGObject, GTK 4.12 and WebKitGTK 6.0"]).spawn());
 +    });
@@ -1830,7 +2043,7 @@ index 0000000..8a4b436
 +    }
 +}
 diff --git a/monolith/native/bar/src/quicktools.rs b/monolith/native/bar/src/quicktools.rs
-index 071772c..8dcaa8b 100644
+index 071772c..8063f79 100644
 --- a/monolith/native/bar/src/quicktools.rs
 +++ b/monolith/native/bar/src/quicktools.rs
 @@ -35,6 +35,8 @@ pub enum Hit {
@@ -1886,7 +2099,7 @@ index 071772c..8dcaa8b 100644
      rbox(pm, x, y, w, h, 0.0, if primary { if lit { alpha(ik.accent, 0.85) } else { ik.accent } } else if lit { ik.control } else { ik.high }, s);
      let fg = if primary { ik.on_accent } else { ik.text };
      let tw = text_w(p, label, 13.0, 5, s) + if icon.is_empty() { 0.0 } else { 24.0 };
-@@ -343,9 +345,9 @@ fn button(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, i
+@@ -343,9 +345,12 @@ fn button(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, i
      if !icon.is_empty() { glyph_f(p, pm, icon, tx + 9.0, y + h / 2.0, 18.0, fg, s, primary); tx += 24.0; }
      p.text_k(pm, label, tx * s, (y + h / 2.0) * s, 13.0 * s, fg, 5);
  }
@@ -1894,11 +2107,24 @@ index 071772c..8dcaa8b 100644
 +pub(crate) fn title(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, t: &str, ik: &Ink, s: f32) { p.text_k(pm, t, x * s, (y + 11.0) * s, 16.0 * s, ik.text, 5); }
  
 -fn ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, frac: f32, col: Color, track: Color, s: f32) {
-+pub(crate) fn ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, frac: f32, col: Color, track: Color, s: f32) {
++pub(crate) fn ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, frac: f32, col: Color, track: Color, s: f32) { ring_from(pm, cx, cy, r, w, 0.0, frac, col, track, s); }
++/// the same, its part starting `turn` of the way round
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn ring_from(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, turn: f32, frac: f32, col: Color, track: Color, s: f32) {
      let stroke = |pm: &mut PixmapMut, a0: f32, a1: f32, col: Color| {
          let mut pb = PathBuilder::new();
          let n = ((a1 - a0).abs() / 0.05).ceil().max(2.0) as usize;
-@@ -379,6 +381,7 @@ pub fn paint(p: &mut Painter, pm: &mut PixmapMut, s: f32, tool: &str, cb: (f32,
+@@ -361,7 +366,8 @@ fn ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, frac: f32, col: Co
+     };
+     stroke(pm, 0.0, 2.0 * PI, track);
+     let f = frac.clamp(0.0, 1.0);
+-    if f > 0.002 { stroke(pm, -PI / 2.0, -PI / 2.0 + 2.0 * PI * f, col); }
++    let a = -PI / 2.0 + 2.0 * PI * turn;
++    if f > 0.002 { stroke(pm, a, a + 2.0 * PI * f, col); }
+ }
+ 
+ /// the open tool in its room `cb` (logical: x, y, w, h); returns what can be pressed
+@@ -379,6 +385,7 @@ pub fn paint(p: &mut Painter, pm: &mut PixmapMut, s: f32, tool: &str, cb: (f32,
              "notes" => notes(p, &mut lm, s, room, st, d, hover, &mut hits),
              "timer" => timer(p, &mut lm, s, room, st, d, hover, &mut hits),
              "usage" => usage(p, &mut lm, s, room, st, d, hover, &mut hits),
@@ -1972,7 +2198,7 @@ index def2c5e..98173db 100644
      // held for the whole list, up to ten minutes a model: a scan with its models here waited
      // for the other languages to come (#958))
 diff --git a/monolith/native/bar/src/wconvert.rs b/monolith/native/bar/src/wconvert.rs
-index 0c96ac6..f66a7b5 100644
+index 0c96ac6..0438a41 100644
 --- a/monolith/native/bar/src/wconvert.rs
 +++ b/monolith/native/bar/src/wconvert.rs
 @@ -73,7 +73,7 @@ pub enum State {
@@ -2057,7 +2283,36 @@ index 0c96ac6..f66a7b5 100644
          }
          drop(j);
          changed();
-@@ -455,7 +467,7 @@ pub fn place(tmp: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, S
+@@ -382,11 +394,18 @@ fn os(v: &[&str]) -> Vec<OsString> { v.iter().map(OsString::from).collect() }
+ 
+ /// ImageMagick's arguments: `src` made into `out` as `to`. One picture out of one that moves or a
+ /// PDF's pages, unless what is asked for holds several
++/// a path as ImageMagick reads one it writes to, or one with a [0] after it: a % doubled (it numbers
++/// pictures by %d, so "100%" and "%d" in a name were a file it couldn't find)
++pub(crate) fn magick_path(p: &Path) -> OsString {
++    use std::os::unix::ffi::{OsStrExt, OsStringExt};
++    OsString::from_vec(p.as_os_str().as_bytes().iter().flat_map(|b| std::iter::repeat_n(*b, if *b == b'%' { 2 } else { 1 })).collect())
++}
++
+ pub fn magick_args(src: &Path, out: &Path, to: &str) -> Vec<OsString> {
+     let mut a = Vec::new();
+     if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) { a.extend(os(&["-background", "none"])); }
+     let mut s = src.as_os_str().to_os_string();
+-    if !matches!(to, "webp" | "tiff" | "pdf" | "gif") { s.push("[0]"); }
++    if !matches!(to, "webp" | "tiff" | "pdf" | "gif") { s = magick_path(src); s.push("[0]"); }
+     a.push(s);
+     a.push("-auto-orient".into());
+     match to {
+@@ -397,7 +416,7 @@ pub fn magick_args(src: &Path, out: &Path, to: &str) -> Vec<OsString> {
+         "avif" => a.extend(os(&["-quality", "70"])),
+         _ => {}
+     }
+-    a.push(out.as_os_str().to_os_string());
++    a.push(magick_path(out));
+     a
+ }
+ 
+@@ -455,7 +474,7 @@ pub fn place(tmp: &Path, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, S
  }
  
  /// job `id`'s result put where it belongs, unless it was cancelled meanwhile (nothing is left then)
@@ -2066,7 +2321,7 @@ index 0c96ac6..f66a7b5 100644
      if stopped(id) { let _ = std::fs::remove_file(tmp); return Err("Stopped".into()); }
      place(tmp, dir, stem, ext)
  }
-@@ -482,7 +494,7 @@ fn download_dir_from(dirs: &str, home: &str) -> Option<PathBuf> {
+@@ -482,7 +501,7 @@ fn download_dir_from(dirs: &str, home: &str) -> Option<PathBuf> {
  
  /// A program run for job `id` in its own process group (Cancel stops what it starts too); its
  /// output's lines to `line` as they come. Err: why it failed (its last words, shortened)
@@ -2075,7 +2330,7 @@ index 0c96ac6..f66a7b5 100644
      use std::os::unix::process::CommandExt;
      if stopped(id) { return Err("Stopped".into()); }
      let prog = cmd.get_program().to_string_lossy().into_owned();
-@@ -544,7 +556,7 @@ pub fn short_error(said: &str) -> String {
+@@ -544,7 +563,7 @@ pub fn short_error(said: &str) -> String {
  
  /// how long a song or video is, seconds. Only for showing how far it is: not told in 15 s, it's
  /// made without (a bar that shows no percent)
@@ -2084,7 +2339,7 @@ index 0c96ac6..f66a7b5 100644
      let mut c = Command::new("ffprobe");
      c.args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"]).arg(f);
      number_from(id, c, Duration::from_secs(15))
-@@ -580,7 +592,12 @@ fn ffmpeg(id: u64, src: &Path, out: &Path, to: &str) -> Result<(), String> {
+@@ -580,7 +599,12 @@ fn ffmpeg(id: u64, src: &Path, out: &Path, to: &str) -> Result<(), String> {
  }
  
  /// a hidden name for what's being made in `dir` (its own extension: the tools go by it)
@@ -2098,7 +2353,7 @@ index 0c96ac6..f66a7b5 100644
  
  fn convert_file(job: &Job, src: &Path) -> Result<PathBuf, String> {
      let to = fmt(job.fmt);
-@@ -588,8 +605,7 @@ fn convert_file(job: &Job, src: &Path) -> Result<PathBuf, String> {
+@@ -588,8 +612,7 @@ fn convert_file(job: &Job, src: &Path) -> Result<PathBuf, String> {
      let tool = route(&ext, to)?;
      if !src.is_file() { return Err("It's gone".into()); }
      let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "converted".into());
