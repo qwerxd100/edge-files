@@ -11,20 +11,93 @@ index feb57fe..02b88e7 100644
      use std::io::Write;
      let Ok(mut c) = Command::new("wl-copy").args(["-t", kind]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
      let put = c.stdin.take().is_some_and(|mut i| i.write_all(t.as_bytes()).is_ok());
+diff --git a/monolith/native/bar/src/cutout.rs b/monolith/native/bar/src/cutout.rs
+new file mode 100644
+index 0000000..5bf7080
+--- /dev/null
++++ b/monolith/native/bar/src/cutout.rs
+@@ -0,0 +1,66 @@
++//! What a picture is of, told from what's behind it (Files' "Remove background" where the
++//! background isn't one plain colour): IS-Net (DIS, Apache-2.0), run by rten as the text reader is.
++//! The model isn't shipped: fetched once (179 MB) from the rembg project, kept in the text reader's
++//! folder and checked against its sum. The work is the shell's own program started again, `monolith-bar cutout`,
++//! so its memory goes when it's done and Cancel stops it.
++
++use std::path::Path;
++use std::process::Command;
++
++use crate::reader::{self, Model};
++use crate::wconvert as wc;
++
++/// the side the model looks at
++const SIDE: usize = 1024;
++const MODEL: Model = Model { id: "isnet", repo: "danielgatis/rembg", rev: "v0.0.0", size: 178648008, sum: "60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a" };
++
++/// `src` without its background, as a PNG at `to`
++pub fn cut(id: u64, src: &Path, to: &Path) -> Result<(), String> {
++    if !cfg!(feature = "reader") { return Err("This build removes plain, one-colour backgrounds only".into()); }
++    let dir = reader::dir();
++    let say = |got: u32, all: u32| wc::progress(id, Some(got as f32 / all.max(1) as f32), "Getting the background remover");
++    let url = format!("https://github.com/{}/releases/download/{}/isnet-general-use.onnx", MODEL.repo, MODEL.rev);
++    reader::fetch_in(&dir, &[MODEL], &[MODEL.id], &say, &|_, part, far| reader::curl_to(&url, part, far)).map_err(|_| if crate::net::off() { "The background remover has to be fetched once, and Internet lookups are off (Settings → General)" } else { "The background remover couldn't be fetched. Is this PC online?" })?;
++    wc::progress(id, None, "Removing background");
++    let part = |ext: &str| dir.join(format!("cutout-{}-{id}.{ext}", std::process::id()));
++    let (rgb, gray) = (part("rgb"), part("gray"));
++    let done = (|| {
++        let side = format!("{SIDE}x{SIDE}");
++        let mut first = src.as_os_str().to_os_string();
++        first.push("[0]");
++        let mut size = String::new();
++        wc::run(id, Command::new("magick").arg(&first).args(["-auto-orient", "-print", "%wx%h\n", "-background", "white", "-alpha", "remove", "-colorspace", "sRGB", "-type", "TrueColor", "-resize", &format!("{side}!"), "-depth", "8"]).arg(&rgb), |l| if size.is_empty() { size = l.trim().to_string(); })?;
++        let exe = std::env::current_exe().ok().filter(|e| e.exists()).unwrap_or_else(|| "/proc/self/exe".into());
++        wc::run(id, Command::new("nice").args(["-n", "10"]).arg(exe).arg("cutout").arg(reader::file_in(&dir, MODEL.id)).arg(&rgb).arg(&gray), |_| {}).inspect_err(|_| { reader::damaged(&dir, &[MODEL], &[MODEL.id]); })?;
++        wc::run(id, Command::new("magick").arg(&first).args(["-auto-orient", "-colorspace", "sRGB", "(", "-size", &side, "-depth", "8"]).arg(&gray).args(["-resize", &format!("{size}!"), ")", "-alpha", "off", "-compose", "CopyOpacity", "-composite"]).arg(to), |_| {})
++    })();
++    for f in [rgb, gray] { let _ = std::fs::remove_file(f); }
++    done
++}
++
++/// `monolith-bar cutout MODEL IN OUT`: IN's pixels (SIDE × SIDE, red green blue) to OUT's (how much each belongs to it)
++pub fn main(a: &[String]) -> i32 {
++    let [model, from, to] = a else { return 1 };
++    match std::fs::read(from).ok().filter(|b| b.len() == SIDE * SIDE * 3).and_then(|b| look(model, &b)) {
++        Some(m) if std::fs::write(to, &m).is_ok() => 0,
++        _ => { eprintln!("The background remover stopped"); 1 }
++    }
++}
++
++#[cfg(not(feature = "reader"))]
++fn look(_: &str, _: &[u8]) -> Option<Vec<u8>> { None }
++#[cfg(feature = "reader")]
++fn look(model: &str, b: &[u8]) -> Option<Vec<u8>> {
++    use rten_tensor::prelude::*;
++    let most = b.iter().copied().max()?.max(1) as f32;
++    let mut data = vec![0f32; b.len()];
++    for (i, v) in b.iter().enumerate() { data[i % 3 * SIDE * SIDE + i / 3] = *v as f32 / most - 0.5; }
++    let m = rten::Model::load_file(model).map_err(|e| eprintln!("{e}")).ok()?;
++    // (several come out, each coarser than the one before: the first)
++    let first = *m.output_ids().first()?;
++    let out = m.run(vec![(*m.input_ids().first()?, rten_tensor::NdTensor::from_data([1, 3, SIDE, SIDE], data).into())], &[first], None).map_err(|e| eprintln!("{e}")).ok()?;
++    let t: rten_tensor::Tensor<f32> = out.into_iter().next()?.try_into().ok()?;
++    let v = t.to_vec();
++    let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(a, z), x| (a.min(*x), z.max(*x)));
++    (v.len() == SIDE * SIDE && hi > lo).then(|| v.iter().map(|x| ((x - lo) / (hi - lo) * 255.0) as u8).collect())
++}
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 0d9fe99..c3f6d4c 100644
+index 0d9fe99..e3ba5f5 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
-@@ -172,6 +172,8 @@ mod thrown;
+@@ -172,6 +172,9 @@ mod thrown;
  mod reader;
  mod translate;
  mod quick;
 +mod quickfiles;
 +mod quicksearch;
++mod cutout;
  mod quicktools;
  mod board;
  mod boardwin;
-@@ -1077,7 +1079,7 @@ struct WsAnim { name: String, layer: LayerSurface, pool: Option<SlotPool>, size:
+@@ -1077,7 +1080,7 @@ struct WsAnim { name: String, layer: LayerSurface, pool: Option<SlotPool>, size:
  struct PinWin { img: tiny_skia::Pixmap,
      /// the picture as it's shown (the buffers' order: blue first; `img` is as its file has it)
      shown: tiny_skia::Pixmap,
@@ -33,7 +106,15 @@ index 0d9fe99..c3f6d4c 100644
      /// held: how far the pointer has gone since (its own movements), whether it has moved yet; the
      /// last click (double-click)
      grab: Option<(f64, f64, bool)>, last_at: Option<(f64, f64)>, last: Option<Instant>,
-@@ -2753,6 +2755,7 @@ fn main() {
+@@ -2315,6 +2318,7 @@ fn main() {
+     if args.get(1).map(String::as_str) == Some("rows") { prefs::dump_rows(); return; }
+     // (a profile tried on in a scratch folder to draw its picture: started by the shell itself)
+     if args.get(1).map(String::as_str) == Some("look") { std::process::exit(profshot::main(args.get(2))); }
++    if args.get(1).map(String::as_str) == Some("cutout") { std::process::exit(cutout::main(&args[2..])); }
+     if args.get(1).map(String::as_str) == Some("read") { std::process::exit(reader::main(&args[2..])); }
+     if args.get(1).map(String::as_str) == Some("livewall") { std::process::exit(livegpu::main(&args[2..])); }
+     if args.get(1).map(String::as_str) == Some("clipplay") { std::process::exit(clipplay::main(&args[2..])); }
+@@ -2753,6 +2757,7 @@ fn main() {
              for i in 0..app.widgets.len() { if matches!(app.widgets[i].spec.kind.as_str(), "convert" | "download") { app.draw_widget(i); } }
              app.widedit_live();
              if app.hub.as_ref().is_some_and(|h| h.tab >= 9) { app.draw_hub(); }
@@ -41,12 +122,22 @@ index 0d9fe99..c3f6d4c 100644
          }
      }).expect("convert source");
      // (the launcher's file search done on its thread: the list again, if that's still what's typed (#472))
-@@ -3438,6 +3441,19 @@ fn main() {
+@@ -3438,6 +3443,29 @@ fn main() {
              match to {
                  DropTo::AppImages => { let files = appimages::dropped(&uris); app.add_appimages(files); app.drop_end(n, true); }
                  DropTo::Convert(item) => { app.convert_dropped(&item, &uris); app.drop_end(n, true); }
 +                DropTo::Files => {
-+                    let ok = if let Some(l) = quickfiles::photos(&uris) {
++                    // (that character says how it's looked up: never the other app's to say)
++                    let uris = uris.replace('\x1f', " ");
++                    let (zone, text) = (quickfiles::zone(), quicksearch::wanted(&uris).map(String::from));
++                    let ok = if let (quickfiles::Zone::Translate, Some(t)) = (zone, &text) {
++                        let (out, colours) = app.search_place();
++                        quicksearch::open(&out, colours, &quicksearch::translate(t));
++                        true
++                    } else if let (quickfiles::Zone::Qr, Some(t)) = (zone, &text) {
++                        match quickfiles::code_of(t) { Ok(f) => app.pin_file(&f.to_string_lossy()), Err(e) => quickfiles::say("No QR code", &e) }
++                        true
++                    } else if let Some(l) = quickfiles::linked(&uris) {
 +                        // (not a picture after all, or gone: its page)
 +                        let (out, colours) = app.search_place();
 +                        quickfiles::fetch(l, move || if let Some(what) = quicksearch::wanted(&uris) { quicksearch::open(&out, colours, what); });
@@ -61,7 +152,7 @@ index 0d9fe99..c3f6d4c 100644
                  to => {
                      let done = done_tx.clone();
                      std::thread::spawn(move || { let (ok, bad) = drop_files(to, &uris, copy); drop_problems(&bad); let _ = done.send((n, ok)); });
-@@ -11710,7 +11726,7 @@ impl App {
+@@ -11710,7 +11738,7 @@ impl App {
          layer.commit();
          let mut shown = img.clone();
          for px in shown.data_mut().chunks_exact_mut(4) { px.swap(0, 2); }
@@ -70,7 +161,7 @@ index 0d9fe99..c3f6d4c 100644
      }
  
      /// a picture file pinned, its own size, centred on the focused screen
-@@ -12065,7 +12081,7 @@ impl App {
+@@ -12065,7 +12093,7 @@ impl App {
          if pw.pool.is_none() { pw.pool = SlotPool::new((w * h * 4) as usize * 2, &self.shm).ok(); }
          let Some(pool) = &mut pw.pool else { return };
          let Ok((buffer, canvas)) = pool.buffer_exact(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
@@ -79,7 +170,7 @@ index 0d9fe99..c3f6d4c 100644
          let s = pw.layer.wl_surface();
          s.set_buffer_scale(pw.scale);
          s.damage_buffer(0, 0, w, h);
-@@ -12088,6 +12104,7 @@ impl App {
+@@ -12088,6 +12116,7 @@ impl App {
              PointerEventKind::Press { button: 0x110, .. } => {
                  match hit {
                      Some(pin::Hit::Close) => { self.pins.remove(i); return; }
@@ -87,7 +178,7 @@ index 0d9fe99..c3f6d4c 100644
                      Some(pin::Hit::Copy) => { if let Ok(png) = pw.img.encode_png() { std::thread::spawn(move || { if let Ok(mut c) = std::process::Command::new("wl-copy").args(["--type", "image/png"]).stdin(std::process::Stdio::piped()).spawn() { use std::io::Write; if let Some(si) = c.stdin.as_mut() { let _ = si.write_all(&png); } drop(c.stdin.take()); let _ = c.wait(); } }); } return; }
                      Some(pin::Hit::Edit) => {
                          let f = crate::secure::runtime_dir().join(format!("monolith-pin-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
-@@ -12116,7 +12133,7 @@ impl App {
+@@ -12116,7 +12145,7 @@ impl App {
              PointerEventKind::Axis { vertical, .. } => {
                  let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
                  if d == 0.0 { return; }
@@ -96,16 +187,71 @@ index 0d9fe99..c3f6d4c 100644
              }
              _ => return,
          }
-@@ -19128,6 +19145,8 @@ impl App {
+@@ -18742,6 +18771,25 @@ impl App {
+         let hit = self.quick[qi].bar.as_ref().and_then(|b| b.hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| h.4));
+         let Some(b) = self.quick[qi].bar.as_mut() else { return true };
+         let vertical = b.edge == "left" || b.edge == "right";
++        match kind {
++            PointerEventKind::Motion { .. } => if let Some((_, _, f, serial)) = HELD_DOWN.with(|h| h.borrow_mut().take_if(|h| (h.0 - x).hypot(h.1 - y) > 8.0)) {
++                let files = quickfiles::carried(&f);
++                let (Some(m), Some(dev), false) = (&self.ddm, &self.data_dev, files.is_empty()) else { return true };
++                let src = m.create_drag_and_drop_source(&self.qh, ["text/uri-list"], DndAction::Copy);
++                src.start_drag(dev, b.layer.wl_surface(), None, serial);
++                let uris = files.iter().map(|f| format!("file://{}\r\n", quickfiles::uri_path(f))).collect::<String>();
++                DRAGGED_OUT.with(|d| *d.borrow_mut() = Some((src, uris)));
++                return true;
++            }
++            PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. } => { HELD_DOWN.with(|h| h.borrow_mut().take()); }
++            // (a press: whatever was dragged has been let go of)
++            PointerEventKind::Press { .. } => { DRAGGED_OUT.with(|d| d.borrow_mut().take()); }
++            PointerEventKind::Release { button: 0x110, .. } => if let Some((_, _, f, _)) = HELD_DOWN.with(|h| h.borrow_mut().take()) {
++                self.quick_tool_press(qi, quicktools::Hit::Files(f));
++                return true;
++            }
++            _ => {}
++        }
+         let outward = |b: &QuickBar, from: f64, now: f64| -> f32 { let d = (now - from) as f32; match b.edge.as_str() { "left" | "top" => d, _ => -d } };
+         match kind {
+             PointerEventKind::Enter { .. } => { b.on_it = true; }
+@@ -18814,6 +18862,10 @@ impl App {
+             }
+             PointerEventKind::Press { button: 0x110, .. } if b.tool_hits.iter().any(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3) => {
+                 let th = b.tool_hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| h.4.clone());
++                // (files: dragged out once it moves, pressed if it's let go of before that)
++                if let (Some(quicktools::Hit::Files(f)), PointerEventKind::Press { serial, .. }) = (&th, kind) {
++                    if !quickfiles::carried(f).is_empty() { HELD_DOWN.with(|h| *h.borrow_mut() = Some((x, y, f.clone(), *serial))); return true; }
++                }
+                 if let Some(th) = th { self.quick_tool_press(qi, th); }
+             }
+             PointerEventKind::Press { button: 0x110, .. } => {
+@@ -18936,6 +18988,8 @@ impl App {
+ 
+     /// the pointer gone from it: put away after its moment (unless pinned or back on it)
+     fn quick_hide_later(&mut self, qi: usize) {
++        // (a drag ends with the surface it began on: it stays till the file is let go of)
++        if DRAGGED_OUT.with(|d| d.borrow().is_some()) { return; }
+         let Some(b) = self.quick.get_mut(qi).and_then(|q| q.bar.as_mut()) else { return };
+         if b.pinned { return; }
+         b.turn += 1;
+@@ -19128,6 +19182,17 @@ impl App {
                      sk.save_view();
                  }
              }
 +            Files(quickfiles::Hit::Pin) => { for f in quickfiles::held() { self.pin_file(&f.to_string_lossy()); } }
++            Files(h @ (quickfiles::Hit::Lens | quickfiles::Hit::Qr)) => {
++                let (out, colours) = self.search_place();
++                if h == quickfiles::Hit::Lens { if let [f] = &quickfiles::held()[..] { quicksearch::open(&out, colours, &quicksearch::picture(f)); } }
++                else if let Some(t) = quickfiles::qr() {
++                    clips::copy("text/plain;charset=utf-8", &t);
++                    quickfiles::say("The QR code is copied", &t);
++                    if t.starts_with("https://") || t.starts_with("http://") { quicksearch::open(&out, colours, &t); }
++                }
++            }
 +            Files(h) => quickfiles::press(h),
              Pad | Size => {}
          }
          self.draw_quick(qi);
-@@ -19204,6 +19223,7 @@ impl App {
+@@ -19204,6 +19269,7 @@ impl App {
          let k_open = b.open.now();
          if std::env::var_os("MONOLITH_BAR_DEBUG").is_some() { eprintln!("quick draw: out {k_out:.3} open {k_open:.3} in_frame {} size {:?}", self.in_frame, b.size); }
          // gone into the edge: let go of
@@ -113,7 +259,7 @@ index 0d9fe99..c3f6d4c 100644
          if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; return; }
          let vertical = b.edge == "left" || b.edge == "right";
          let (sw, sh) = (b.size.0 as f32, b.size.1 as f32);
-@@ -19314,7 +19334,7 @@ impl App {
+@@ -19314,7 +19380,7 @@ impl App {
                  let shift = |cb: (f32, f32, f32, f32), d: f32| if vertical { (cb.0, cb.1 + d, cb.2, cb.3) } else { (cb.0 + d, cb.1, cb.2, cb.3) };
                  let d = quicktools::Data { timer: self.timer, notes: &self.quick_notes, stats: &self.stats };
                  let mut draw_tool = |painter: &mut draw::Painter, pm: &mut tiny_skia::PixmapMut, t: &str, cb: (f32, f32, f32, f32), alpha: f32, hover: Option<&quicktools::Hit>| -> Vec<(f32, f32, f32, f32, quicktools::Hit)> {
@@ -122,7 +268,12 @@ index 0d9fe99..c3f6d4c 100644
                          quicktools::paint(painter, pm, sc as f32, t, (cb.0 + 4.0, cb.1 + 4.0, cb.2 - 8.0, cb.3 - 8.0), &self.quick_tools, &d, hover, alpha)
                      } else { quick::paint_placeholder(painter, pm, sc as f32, cb, t, alpha); Vec::new() }
                  };
-@@ -22666,12 +22686,12 @@ use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_dat
+@@ -22662,16 +22728,16 @@ fn sleep_watch(tx: channel::Sender<()>, locked: std::sync::mpsc::Receiver<()>) {
+ // ── drag and drop: files from an app (text/uri-list) on the AppImages window, on a desktop
+ // icon that takes them (the Trash, Home, a folder), or files and links on a Convert widget ──
+ use smithay_client_toolkit::data_device_manager::{data_device::DataDeviceHandler, data_offer::{DataOfferHandler, DragOffer}};
+-use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_data_device_manager::DndAction};
++use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_data_device_manager::DndAction, wl_data_source::WlDataSource};
  
  /// where dropped files go (Convert: a Convert widget, by its id; it takes links too)
  #[derive(Clone, Debug, PartialEq)]
@@ -137,7 +288,7 @@ index 0d9fe99..c3f6d4c 100644
      want.iter().copied().find(|m| offered.iter().any(|t| t == m))
  }
  
-@@ -22689,7 +22709,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
+@@ -22689,7 +22755,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
          DropTo::Trash if copy => (false, vec!["Only a move goes to the Trash".into()]),
          DropTo::Trash => if deskicons::to_trash(&files) { (true, Vec::new()) } else { (false, vec!["The Trash didn't take them".into()]) },
          DropTo::Into(dir) => { let bad = put_into(&files, &dir, copy); (bad.is_empty(), bad) }
@@ -146,15 +297,15 @@ index 0d9fe99..c3f6d4c 100644
      }
  }
  
-@@ -22789,6 +22809,7 @@ impl App {
+@@ -22789,6 +22855,7 @@ impl App {
      /// where files held over a surface would go
      fn drop_target(&self, surface: &wl_surface::WlSurface) -> Option<DropTo> {
          if self.appimg_win.as_ref().is_some_and(|w| w.p.layer.wl_surface() == surface && w.p.closing.is_none()) { return Some(DropTo::AppImages); }
-+        if self.quick_spec.tools.iter().any(|t| t == "files") && self.quick.iter().any(|q| q.bar.as_ref().is_some_and(|b| b.layer.wl_surface() == surface)) { return Some(DropTo::Files); }
++        if DRAGGED_OUT.with(|d| d.borrow().is_none()) && self.quick_spec.tools.iter().any(|t| t == "files") && self.quick.iter().any(|q| q.bar.as_ref().is_some_and(|b| b.layer.wl_surface() == surface)) { return Some(DropTo::Files); }
          // (the Convert and Download menus)
          if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
          // (a Convert widget: each widget is its own surface)
-@@ -22796,6 +22817,36 @@ impl App {
+@@ -22796,6 +22863,36 @@ impl App {
          self.icon_drop_into(surface).map(|(_, to)| to)
      }
  
@@ -191,7 +342,7 @@ index 0d9fe99..c3f6d4c 100644
      /// files or links dropped on a Convert widget: made into the format it has picked
      fn convert_dropped(&mut self, item: &str, text: &str) {
          if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
-@@ -22808,10 +22859,22 @@ impl App {
+@@ -22808,10 +22905,23 @@ impl App {
  }
  
  impl DataDeviceHandler for App {
@@ -199,15 +350,16 @@ index 0d9fe99..c3f6d4c 100644
 +    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, x: f64, y: f64, surface: &wl_surface::WlSurface) {
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let to = self.drop_target(surface).filter(|t| offer.with_mime_types(|m| drop_mime(t, m)).is_some());
-+        if offer.with_mime_types(|m| drop_mime(&DropTo::Files, m)).is_some() { self.quick_drag(surface, x, y); }
++        if offer.with_mime_types(|m| drop_mime(&DropTo::Files, m)).is_some() && DRAGGED_OUT.with(|d| d.borrow().is_none()) { self.quick_drag(surface, x, y); }
          match &to {
 +            Some(DropTo::Files) => {
 +                let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Files, m));
 +                offer.accept_mime_type(offer.serial, mime.map(String::from));
 +                offer.set_actions(DndAction::Copy, DndAction::Copy);
-+                quickfiles::hover(true, mime != Some("text/uri-list"));
 +                // (a link dragged from a page comes as a list too, with the page's own kinds beside it)
-+                if mime != Some("text/uri-list") || offer.with_mime_types(|m| m.iter().any(|m| m == "text/html" || m == "text/x-moz-url")) {
++                let words = mime != Some("text/uri-list") || offer.with_mime_types(|m| m.iter().any(|m| m == "text/html" || m == "text/x-moz-url"));
++                quickfiles::hover(true, words);
++                if words {
 +                    let (out, colours) = self.search_place();
 +                    quicksearch::ready(&out, colours);
 +                }
@@ -215,7 +367,7 @@ index 0d9fe99..c3f6d4c 100644
              // (copied, never moved: the originals stay where they are)
              Some(DropTo::Convert(item)) => {
                  let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
-@@ -22843,6 +22906,7 @@ impl DataDeviceHandler for App {
+@@ -22843,11 +22953,16 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -223,7 +375,16 @@ index 0d9fe99..c3f6d4c 100644
      }
      fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, x: f64, y: f64) {
          // (a file or a link held over the bar's Convert or Download: its menu opens, to drop it there.
-@@ -22860,6 +22924,7 @@ impl DataDeviceHandler for App {
+         // Opened first by hand, the click that picks up the file would close it)
+         let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
++        if let Some(b) = self.quick.iter().filter_map(|q| q.bar.as_ref()).find(|b| b.layer.wl_surface() == &offer.surface) {
++            quickfiles::over(b.tool_hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| &h.4));
++            return;
++        }
+         let up = island::Spec::of(&prefs::load()).side != 0;
+         let Some((t, out)) = self.bars.iter().find(|b| b.layer.wl_surface() == &offer.surface).and_then(|b| {
+             let at = if up { y } else { x };
+@@ -22860,6 +22975,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -231,7 +392,30 @@ index 0d9fe99..c3f6d4c 100644
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let Some(to) = self.drop_target(&offer.surface) else { return };
          let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
-@@ -22920,7 +22985,7 @@ impl DataOfferHandler for App {
+@@ -22916,11 +23032,30 @@ impl App {
+     }
+ }
+ 
++thread_local! {
++    /// a button that stands for files, held down: where, and the press it was
++    static HELD_DOWN: std::cell::RefCell<Option<(f64, f64, quickfiles::Hit, u32)>> = const { std::cell::RefCell::new(None) };
++    /// files being dragged out of Quick access, as the list the other app gets
++    static DRAGGED_OUT: std::cell::RefCell<Option<(smithay_client_toolkit::data_device_manager::data_source::DragSource, String)>> = const { std::cell::RefCell::new(None) };
++}
++
++impl smithay_client_toolkit::data_device_manager::data_source::DataSourceHandler for App {
++    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: String, mut fd: smithay_client_toolkit::data_device_manager::WritePipe) {
++        let Some(t) = DRAGGED_OUT.with(|d| d.borrow().as_ref().map(|d| d.1.clone())) else { return };
++        std::thread::spawn(move || { let _ = std::io::Write::write_all(&mut fd, t.as_bytes()); });
++    }
++    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) { DRAGGED_OUT.with(|d| d.borrow_mut().take()); self.quick_drag_gone(); }
++    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) { DRAGGED_OUT.with(|d| d.borrow_mut().take()); self.quick_drag_gone(); }
++    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
++    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
++    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
++}
++
+ impl DataOfferHandler for App {
      fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, offer: &mut DragOffer, _: DndAction) {
          match self.drop_target(&offer.surface) {
              Some(DropTo::AppImages) => offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy),
@@ -423,10 +607,10 @@ index f35ee9f..8f63852 100644
  /// the curves joining it to the edge (Theme.islandEar): none when square or cut
 diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
 new file mode 100644
-index 0000000..dd2b50d
+index 0000000..ef3f615
 --- /dev/null
 +++ b/monolith/native/bar/src/quickfiles.rs
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,881 @@
 +//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
 +//! them; pick what to do and the result is saved beside the original. The work itself is a job of
 +//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
@@ -470,14 +654,17 @@ index 0000000..dd2b50d
 +
 +#[derive(Clone, Copy, Debug, PartialEq)]
 +pub enum Page { Main, Fit, Convert, Cut, Organize, /* every file held, from this one on */ All(usize) }
++/// what's done with text let go of there
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Zone { Search, Translate, Qr }
 +/// how many files a page of All shows
 +const ROWS: usize = 10;
 +
 +#[derive(Clone, Debug, PartialEq)]
-+pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, /* one of the files held, opened */ See(usize), LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), Clear }
++pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, /* one of the files held, opened */ See(usize), /* what's held, to be dragged out */ Held, /* where text is let go of */ Zone(Zone), /* (main.rs: the mini browser) */ Lens, /* what the picture's QR code says */ Qr, Phone, LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), Clear }
 +
-+struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, getting: bool, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
-+static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, getting: false, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
++struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, zone: Zone, qr: Option<String>, getting: bool, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
++static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, zone: Zone::Search, qr: None, getting: false, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
 +
 +/// the local files and folders in a drop or on the clipboard
 +fn parse(text: &str) -> Vec<PathBuf> {
@@ -497,43 +684,91 @@ index 0000000..dd2b50d
 +    st.turn += 1;
 +    let turn = st.turn;
 +    (st.page, st.len, st.from, st.to, st.plan, st.undo) = (Page::Main, 0, 0, 0, Vec::new(), false);
-+    (st.files, st.getting) = (files.clone(), false);
++    (st.files, st.getting, st.qr) = (files.clone(), false, None);
 +    drop(st);
 +    wc::changed();
-+    // (a clip's length, a folder's files: looked up on a thread)
++    // (a clip's length, a folder's files, a picture's QR code: looked up on a thread)
 +    if let [f] = &files[..] {
 +        let f = f.clone();
 +        std::thread::spawn(move || {
-+            let (mut len, mut plan, mut undo) = (0, Vec::new(), false);
++            let (mut len, mut plan, mut undo, mut qr) = (0, Vec::new(), false, None);
 +            if f.is_dir() {
 +                let mut n: BTreeMap<&'static str, usize> = BTreeMap::new();
 +                for (_, to) in plan_of(&f) { *n.entry(to).or_default() += 1; }
 +                plan = n.into_iter().collect();
 +                undo = journal().contains_key(&*f.to_string_lossy());
 +            } else if matches!(kind(&f), What::Is(Kind::Video | Kind::Sound)) { len = wc::length_of(0, &f).unwrap_or(0.0).ceil() as u32; }
++            else if kind(&f) == What::Is(Kind::Picture) { qr = code_in(&f); }
 +            let mut st = wc::lock(&ST);
-+            if st.turn == turn { (st.len, st.to, st.plan, st.undo) = (len, len, plan, undo); drop(st); wc::changed(); }
++            if st.turn == turn { (st.len, st.to, st.plan, st.undo, st.qr) = (len, len, plan, undo, qr); drop(st); wc::changed(); }
 +        });
 +    }
 +    true
 +}
 +
-+const PHOTOS: [(&str, &str); 8] = [("png", "png"), ("jpg", "jpeg"), ("jpeg", "jpeg"), ("webp", "webp"), ("gif", "gif"), ("avif", "avif"), ("bmp", "bmp"), ("heic", "heic")];
++/// what the QR code on a picture says
++fn code_in(f: &Path) -> Option<String> {
++    let o = Command::new("zbarimg").args(["-q", "--raw", "-Sdisable", "-Sqrcode.enable"]).arg(first(f)).stderr(std::process::Stdio::null()).output().ok()?;
++    Some(String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|t| !t.is_empty())
++}
++pub fn qr() -> Option<String> { wc::lock(&ST).qr.clone() }
 +
-+/// links to pictures and nothing else (told by how the address ends): each with a name for its file
-+pub fn photos(text: &str) -> Option<Vec<(String, String)>> {
++/// a QR code of `text`, as a picture
++pub fn code_of(text: &str) -> Result<PathBuf, String> {
++    use std::io::Write;
++    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
++    let to = dir.join("monolith-qr.png");
++    let mut c = Command::new("qrencode").args(["-s", "10", "-m", "3", "-o"]).arg(&to).stdin(std::process::Stdio::piped()).spawn().map_err(|_| "Needs qrencode")?;
++    if let Some(mut i) = c.stdin.take() { let _ = i.write_all(text.trim().as_bytes()); }
++    if c.wait().is_ok_and(|s| s.success()) { Ok(to) } else { Err("It's too long for a QR code".into()) }
++}
++
++pub fn say(what: &str, more: &str) { crate::reap::bg(Command::new("notify-send").args(["-a", "Monolith", "--", what, more]).spawn()); }
++
++/// LocalSend, however it's installed here
++fn phone() -> Option<&'static [String]> {
++    static P: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
++    P.get_or_init(|| {
++        if let Some(p) = ["localsend", "localsend_app"].iter().find(|p| crate::clips::which(p).is_some()) { return Some(vec![p.to_string()]); }
++        let id = "org.localsend.localsend_app";
++        let home = std::env::var("HOME").unwrap_or_default();
++        ["/var/lib/flatpak".to_string(), format!("{home}/.local/share/flatpak")].iter().any(|d| Path::new(d).join("app").join(id).exists()).then(|| ["flatpak", "run", "--file-forwarding", id, "@@"].map(String::from).to_vec())
++    }).as_deref()
++}
++
++/// the files a button stands for: dragged from it, they go where they're let go of
++pub fn carried(h: &Hit) -> Vec<PathBuf> {
++    match h {
++        Hit::Held => held(),
++        Hit::See(i) => held().into_iter().skip(*i).take(1).collect(),
++        Hit::Open(id) => wc::list(LIST).into_iter().filter(|j| j.id == *id).filter_map(|j| if let Js::Done(p) = j.state { Some(p) } else { None }).filter(|p| p.exists()).collect(),
++        _ => Vec::new(),
++    }
++}
++
++const LINKED: [(&str, &str); 13] = [("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif"), ("avif", "image/avif"), ("bmp", "image/bmp"), ("heic", "image/heic"),
++    ("mp4", "video/mp4"), ("m4v", "video/mp4"), ("webm", "video/webm"), ("mov", "video/quicktime"), ("mkv", "video/x-matroska")];
++
++/// a file's path as an address has it
++pub fn uri_path(f: &Path) -> String {
++    use std::os::unix::ffi::OsStrExt;
++    f.as_os_str().as_bytes().iter().map(|b| if b.is_ascii_alphanumeric() || b"/-._~".contains(b) { (*b as char).to_string() } else { format!("%{b:02X}") }).collect()
++}
++
++/// links to pictures or videos and nothing else (told by how the address ends): each with a name for its file
++pub fn linked(text: &str) -> Option<Vec<(String, String)>> {
 +    let l: Vec<_> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| {
 +        let path = l.strip_prefix("https://").or_else(|| l.strip_prefix("http://"))?.split(['?', '#']).next()?;
 +        let (stem, ext) = path.split_once('/')?.1.rsplit('/').next()?.rsplit_once('.')?;
-+        if l.contains(char::is_whitespace) || !PHOTOS.iter().any(|(e, _)| ext.eq_ignore_ascii_case(e)) { return None; }
++        if l.contains(char::is_whitespace) || !LINKED.iter().any(|(e, _)| ext.eq_ignore_ascii_case(e)) { return None; }
 +        let stem = crate::pct_decode(stem).replace(|c: char| c == '/' || c.is_control(), "_");
 +        let stem = stem.trim_start_matches('.').trim();
-+        Some((l.to_string(), if stem.is_empty() { "photo" } else { stem }.to_string()))
++        Some((l.to_string(), if stem.is_empty() { "file" } else { stem }.to_string()))
 +    }).collect::<Option<_>>()?;
 +    (1..=20).contains(&l.len()).then_some(l)
 +}
 +
-+/// the pictures at `links` saved in Downloads and held, as if they were dropped. One that can't be had: `failed`
++/// the files at `links` saved in Downloads and held, as if they were dropped. One that can't be had: `failed`
 +pub fn fetch(links: Vec<(String, String)>, failed: impl FnOnce() + Send + 'static) {
 +    let mut st = wc::lock(&ST);
 +    st.turn += 1;
@@ -545,13 +780,13 @@ index 0000000..dd2b50d
 +    std::thread::spawn(move || {
 +        let dir = wc::downloads();
 +        let _ = std::fs::create_dir_all(&dir);
-+        let tmp = dir.join(format!(".monolith-photo-{}-{turn}", std::process::id()));
++        let tmp = dir.join(format!(".monolith-link-{}-{turn}", std::process::id()));
 +        let (mut got, all) = (Vec::new(), links.len());
 +        for (url, stem) in links {
-+            let o = crate::net::curl().args(["-sSL", "--fail", "--globoff", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "60", "--max-filesize", "100M", "-w", "%{content_type}", "-o"]).arg(&tmp).arg("--").arg(url).output();
++            let o = crate::net::curl().args(["-sSL", "--fail", "--globoff", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "900", "--speed-limit", "1000", "--speed-time", "20", "--max-filesize", "1G", "-w", "%{content_type}", "-o"]).arg(&tmp).arg("--").arg(url).output();
 +            // (what the server says it is, not what the address does: a "png" may come as webp)
 +            let kind = o.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase()).unwrap_or_default();
-+            let ext = kind.split(';').next().and_then(|k| k.trim().strip_prefix("image/")).and_then(|k| PHOTOS.iter().find(|p| p.1 == k)).map(|p| p.0);
++            let ext = kind.split(';').next().and_then(|k| LINKED.iter().find(|p| p.1 == k.trim())).map(|p| p.0);
 +            match ext.filter(|_| size(&tmp) > 0).and_then(|e| wc::place(&tmp, &dir, &stem, e).ok()) { Some(p) => got.push(p), None => { let _ = std::fs::remove_file(&tmp); break; } }
 +        }
 +        let mut st = wc::lock(&ST);
@@ -568,8 +803,17 @@ index 0000000..dd2b50d
 +/// files held over it, not dropped yet (`words`: text, to look up)
 +pub fn hover(on: bool, words: bool) {
 +    let mut st = wc::lock(&ST);
++    if on { st.zone = Zone::Search; }
 +    if (st.over, st.words) != (on, words) { (st.over, st.words) = (on, words); drop(st); wc::changed(); }
 +}
++
++/// text is held over this button (none of the zones: it's searched for)
++pub fn over(h: Option<&H>) {
++    let z = if let Some(H::Files(Hit::Zone(z))) = h { *z } else { Zone::Search };
++    let mut st = wc::lock(&ST);
++    if st.zone != z { st.zone = z; drop(st); wc::changed(); }
++}
++pub fn zone() -> Zone { wc::lock(&ST).zone }
 +
 +pub fn held() -> Vec<PathBuf> { wc::lock(&ST).files.clone() }
 +
@@ -577,7 +821,9 @@ index 0000000..dd2b50d
 +    let mut st = wc::lock(&ST);
 +    match h {
 +        Hit::Go(p) => st.page = p,
-+        Hit::Pin => {}
++        Hit::Pin | Hit::Lens | Hit::Qr | Hit::Zone(_) => {}
++        Hit::Held => if let [f] = &st.files[..] { crate::reap::bg(Command::new("xdg-open").arg(f).spawn()); }
++        Hit::Phone => if let Some([p, a @ ..]) = phone() { crate::reap::bg(Command::new(p).args(a).args(&st.files).args(a.last().filter(|l| *l == "@@")).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()); }
 +        Hit::LetGo => { st.files.clear(); st.page = Page::Main; st.turn += 1; }
 +        Hit::From(d) => st.from = st.from.saturating_add_signed(d).min(st.to.saturating_sub(1)),
 +        Hit::To(d) => st.to = st.to.saturating_add_signed(d).clamp(st.from + 1, st.len.max(st.from + 1)),
@@ -596,8 +842,8 @@ index 0000000..dd2b50d
 +        Hit::See(i) => if let Some(f) = st.files.get(i) { crate::reap::bg(Command::new("xdg-open").arg(f).spawn()); }
 +        Hit::Paste => { std::thread::spawn(|| {
 +            let t = wc::clipboard();
-+            match photos(&t) {
-+                Some(l) => fetch(l, || crate::reap::bg(Command::new("notify-send").args(["-a", "Monolith", "--", "Couldn't get the picture", "The link may have run out"]).spawn())),
++            match linked(&t) {
++                Some(l) => fetch(l, || say("Couldn't get the file", "The link may have run out")),
 +                None => { take(&t); }
 +            }
 +        }); }
@@ -631,6 +877,8 @@ index 0000000..dd2b50d
 +        add("keep", "Pin on screen", Hit::Pin);
 +        if one { add("crop", "Crop, draw", Hit::Crop); }
 +        add("picture_as_pdf", "To PDF", Hit::Do(Op::Pdf));
++        if one { add("image_search", "Find it online", Hit::Lens); }
++        if st.qr.is_some() { add("qr_code_scanner", "Open the QR code", Hit::Qr); }
 +    } else if all(What::Is(Kind::Video)) || all(What::Is(Kind::Sound)) {
 +        add(compress.0, compress.1, compress.2);
 +        add("fit_screen", "Make it fit", Hit::Go(Page::Fit));
@@ -646,6 +894,7 @@ index 0000000..dd2b50d
 +        if st.undo { add("undo", "Undo organizing", Hit::Do(Op::Undo)); }
 +    }
 +    add("folder_zip", "Pack into ZIP", Hit::Do(Op::Zip));
++    if phone().is_some() { add("phonelink", "Send to phone", Hit::Phone); }
 +    a
 +}
 +
@@ -707,13 +956,13 @@ index 0000000..dd2b50d
 +        }
 +        (Op::Mute, _) => make(id, f, " (no sound)", &e, |t| ff(id, f, t, op, &[], &args(&["-map", "0:v:0", "-c", "copy", "-an"]), None, (0.0, 1.0))),
 +        (Op::Cutout, _) => make(id, f, " (no background)", "png", |t| {
-+            // shortcut: one plain colour touching the edges only; a segmentation model for photos
++            // (one plain colour all round: magick takes it, exact and at once. Anything else: the model)
 +            let px = crate::wall::whole(f).ok_or("The picture can't be read")?;
 +            let (w, h, d) = (px.width() as usize, px.height() as usize, px.data());
 +            let at = |x: usize, y: usize| { let k = (y * w + x) * 4; [d[k], d[k + 1], d[k + 2], d[k + 3]] };
 +            let c = [at(0, 0), at(w - 1, 0), at(0, h - 1), at(w - 1, h - 1)];
 +            if c.iter().any(|c| c[3] < 250) { return Err("It has no background already".into()); }
-+            if c.iter().any(|x| (0..3).any(|k| x[k].abs_diff(c[0][k]) > 24)) { return Err("Works on a plain, one-colour background only".into()); }
++            if c.iter().any(|x| (0..3).any(|k| x[k].abs_diff(c[0][k]) > 24)) { return crate::cutout::cut(id, f, t); }
 +            // (blue first, as `whole` reads it)
 +            let col = format!("rgb({},{},{})", c[0][2], c[0][1], c[0][0]);
 +            wc::run(id, Command::new("magick").arg(first(f)).args(["-auto-orient", "-bordercolor", &col, "-border", "1", "-alpha", "set", "-fuzz", "9%", "-fill", "none", "-draw", "alpha 0,0 floodfill", "-shave", "1x1"]).arg(t), |_| {})
@@ -924,12 +1173,26 @@ index 0000000..dd2b50d
 +    let mut cy = y + 40.0;
 +    if st.files.is_empty() || st.over {
 +        let ph = 190.0;
-+        qt::rbox(pm, x, cy, w, ph, 8.0, if st.over { ik.acc_box } else { ik.high }, s);
-+        let fg = if st.over { ik.on_acc_box } else { ik.text };
-+        glyph_f(p, pm, if st.over && st.words { "search" } else { "upload_file" }, x + w / 2.0, cy + 56.0, 40.0, if st.over { fg } else { ik.accent }, s, false);
-+        mid(p, pm, if st.over && st.words { "Let go to search or get a photo" } else if st.over { "Let go" } else if st.getting { "Getting the photo…" } else { "Drop files, or text to search" }, x + w / 2.0, cy + 100.0, 14.0, fg, s);
++        let lit = st.over && (!st.words || st.zone == Zone::Search);
++        qt::rbox(pm, x, cy, w, ph, 8.0, if lit { ik.acc_box } else { ik.high }, s);
++        let fg = if lit { ik.on_acc_box } else { ik.text };
++        glyph_f(p, pm, if st.over && st.words { "search" } else { "upload_file" }, x + w / 2.0, cy + 56.0, 40.0, if lit { fg } else { ik.accent }, s, false);
++        mid(p, pm, if st.over && st.words { "Search, or get a linked file" } else if st.over { "Let go" } else if st.getting { "Getting the file…" } else { "Drop files, or text to search" }, x + w / 2.0, cy + 100.0, 14.0, fg, s);
 +        if !st.over && !st.getting { put(p, pm, (x + w / 2.0 - 100.0, cy + 130.0, 200.0, 36.0), "content_paste", "Paste copied files", false, Hit::Paste, hover, &ik, s, hits); }
 +        cy += ph + 14.0;
++        // (text: what else can be done with it, by where it's let go of)
++        if st.over && st.words {
++            for (z, icon, name) in [(Zone::Translate, "translate", "Translate"), (Zone::Qr, "qr_code_scanner", "Make a QR code")] {
++                let (bh, on) = ((y + h - cy - 14.0).clamp(80.0, 130.0), st.zone == z);
++                qt::rbox(pm, x, cy, w, bh, 8.0, if on { ik.acc_box } else { ik.high }, s);
++                let fg = if on { ik.on_acc_box } else { ik.text };
++                glyph_f(p, pm, icon, x + w / 2.0, cy + bh / 2.0 - 16.0, 32.0, if on { fg } else { ik.accent }, s, false);
++                mid(p, pm, name, x + w / 2.0, cy + bh / 2.0 + 20.0, 14.0, fg, s);
++                hits.push((x, cy, w, bh, H::Files(Hit::Zone(z))));
++                cy += bh + 14.0;
++            }
++            return;
++        }
 +    } else {
 +        // what's held
 +        let f = &st.files[0];
@@ -942,6 +1205,7 @@ index 0000000..dd2b50d
 +        let t = qt::cut(p, &name, 14.0, 5, w - if many { 220.0 } else { 110.0 }, s);
 +        p.text_k(pm, &t, (x + 54.0) * s, (cy + 19.0) * s, 14.0 * s, ik.text, 5);
 +        p.text_k(pm, &sub, (x + 54.0) * s, (cy + 38.0) * s, 12.0 * s, ik.sub, 0);
++        hits.push((x, cy, w, 56.0, H::Files(Hit::Held)));
 +        round(p, pm, x + w - 44.0, cy + 12.0, "close", Hit::LetGo, hover, &ik, s, hits);
 +        if many { put(p, pm, (x + w - 160.0, cy + 11.0, 110.0, 34.0), "list", "View all", false, Hit::Go(if matches!(st.page, Page::All(_)) { Page::Main } else { Page::All(0) }), hover, &ik, s, hits); }
 +        cy += 68.0;
@@ -1125,13 +1389,25 @@ index 0000000..dd2b50d
 +        let _ = std::fs::remove_dir_all(&d);
 +    }
 +
++    /// a code made is read back; a picture without one has none
 +    #[test]
-+    fn links_to_photos_are_told_from_other_text() {
-+        let one = |t: &str| photos(t).map(|l| l[0].1.clone());
++    fn qr_codes_there_and_back() {
++        if !have("qrencode") || !have("zbarimg") { return; }
++        let t = "https://a.b/c?d=є&e=1";
++        assert_eq!(code_in(&code_of(t).unwrap()).as_deref(), Some(t));
++        assert!(code_of(&"x".repeat(5000)).is_err());
++        let d = scratch("qr");
++        made(&["magick", "-size", "50x50", "xc:red"], &d.join("a.png"));
++        assert_eq!(code_in(&d.join("a.png")), None);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++    #[test]
++    fn links_to_files_are_told_from_other_text() {
++        let one = |t: &str| linked(t).map(|l| l[0].1.clone());
 +        assert_eq!(one("https://cdn.discordapp.com/attachments/1/2/image.png?ex=6b&is=6b&hm=a1&\n").as_deref(), Some("image"));
 +        assert_eq!(one("http://a.b/..%2F..%2Fx%20y.JPG#z").as_deref(), Some("_.._x y"));
-+        assert_eq!(photos("# list\r\nhttps://a.b/1.webp\r\nhttps://a.b/2.gif\r\n").map(|l| l.len()), Some(2));
-+        for t in ["", "https://a.png", "https://a.b/c?f=x.png", "https://a.b/c.html", "file:///a/b.png", "see https://a.b/c.png", "https://a.b/c.png now.png", "https://a.b/1.png\nwords"] { assert_eq!(photos(t), None, "{t:?}"); }
++        assert_eq!(linked("# list\r\nhttps://a.b/1.webp\r\nhttps://a.b/2.MP4\r\n").map(|l| l.len()), Some(2));
++        for t in ["", "https://a.png", "https://a.b/c?f=x.png", "https://a.b/c.html", "file:///a/b.png", "see https://a.b/c.png", "https://a.b/c.png now.png", "https://a.b/1.png\nwords"] { assert_eq!(linked(t), None, "{t:?}"); }
 +    }
 +    #[test]
 +    fn rates_keep_under() {
@@ -1154,7 +1430,7 @@ index 0000000..dd2b50d
 +        let px = crate::wall::whole(&cut).unwrap();
 +        assert_eq!((px.width(), px.height()), (200, 200));
 +        assert_eq!((px.pixel(2, 2).unwrap().alpha(), px.pixel(100, 100).unwrap().alpha()), (0, 255));
-+        assert!(job(9603, &[a.clone()], Op::Cutout).is_err());
++        assert!(job(9603, &[cut.clone()], Op::Cutout).unwrap_err().contains("already"));
 +        assert!(job(9604, &[a.clone()], Op::Fit(DISCORD)).unwrap_err().contains("already"));
 +        let pdf = job(9605, &[a.clone(), b.clone()], Op::Pdf).unwrap();
 +        assert!(size(&pdf) > 0);
@@ -1204,7 +1480,10 @@ index 0000000..dd2b50d
 +        for (id, state) in [(9620, Js::Done(d.join("cat.png"))), (9621, Js::Failed("It fits already (3.9 MB)".into())), (9622, Js::Working(Some(0.42), "Preparing for Discord"))] { wc::lock(&wc::JOBS).push(Job { id, widget: LIST.into(), name: "Holiday clip.mp4".into(), src: src.clone(), fmt: "", state, quality: None }); }
 +        let set = |files: Vec<PathBuf>, page, plan| { let mut st = wc::lock(&ST); (st.files, st.page, st.len, st.from, st.to, st.plan) = (files, page, 95, 12, 60, plan); };
 +        for (n, g) in [("video", Page::Main), ("fit", Page::Fit), ("convert", Page::Convert), ("trim", Page::Cut)] { set(vec![f.clone()], g, Vec::new()); shot(n); }
-+        set(vec![d.join("cat.png")], Page::Main, Vec::new()); shot("picture");
++        set(vec![d.join("cat.png")], Page::Main, Vec::new());
++        wc::lock(&ST).qr = Some("https://a.b".into());
++        shot("picture");
++        hover(true, true); over(Some(&H::Files(Hit::Zone(Zone::Translate)))); shot("text"); hover(false, false);
 +        let many: Vec<PathBuf> = (1..=23).map(|i| { let f = d.join(format!("Holiday picture with quite a long name, number {i}.png")); std::fs::write(&f, vec![0u8; i * 40_000]).unwrap(); f }).collect();
 +        set(many.clone(), Page::Main, Vec::new()); shot("many");
 +        for from in [0, 10, 20] { set(many.clone(), Page::All(from), Vec::new()); shot(&format!("all{from}")); }
@@ -1215,16 +1494,17 @@ index 0000000..dd2b50d
 +}
 diff --git a/monolith/native/bar/src/quicksearch.py b/monolith/native/bar/src/quicksearch.py
 new file mode 100644
-index 0000000..1b9f765
+index 0000000..0667875
 --- /dev/null
 +++ b/monolith/native/bar/src/quicksearch.py
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,251 @@
 +# Quick access's mini browser: what was dragged to the edge, searched for in a small window there
 +# (arguments: SCREEN BACKGROUND BOX TEXT ACCENT. What to look for comes on stdin, up to its end: started while
-+# something is still dragged, it's ready by the time it's let go. Nothing came: it ends, never seen)
-+import ctypes, json, re, subprocess, sys, threading
++# something is still dragged, it's ready by the time it's let go. Nothing came: it ends, never seen.
++# "\x1ftranslate\x1f" before it: translated instead; "\x1fpicture\x1f": a picture's path, looked up by what's in it)
++import base64, ctypes, json, os, re, shutil, subprocess, sys, threading
 +from pathlib import Path
-+from urllib.parse import quote_plus
++from urllib.parse import parse_qs, quote_plus, urlsplit
 +try: ctypes.CDLL("libgtk4-layer-shell.so.0")  # (before GTK loads libwayland)
 +except OSError: pass
 +import gi
@@ -1244,8 +1524,20 @@ index 0000000..1b9f765
 +# (browsers built on Chromium keep their settings alike: the .desktop name's start, the folder in ~/.config or in the Flatpak's own)
 +BROWSERS = {"helium": "net.imput.helium", "google-chrome": "google-chrome", "chromium": "chromium", "brave": "BraveSoftware/Brave-Browser", "vivaldi": "vivaldi", "microsoft-edge": "microsoft-edge",
 +            "com.google.Chrome": "google-chrome", "org.chromium.Chromium": "chromium", "com.brave.Browser": "BraveSoftware/Brave-Browser", "com.vivaldi.Vivaldi": "vivaldi", "com.microsoft.Edge": "microsoft-edge"}
-+# (light unless told, whatever the system says. Google's phone page can't be told)
++# (light unless told, whatever the system says)
 +DARK = {"duckduckgo": "&kae=d"}
++# (Google mostly sends a light page whatever it's told: turned dark here, pictures as they were)
++NIGHT = """if (location.hostname.split(".").includes("google")) {
++    const s = document.createElement("style")
++    s.textContent = `html { background: #fff; filter: invert(.88) hue-rotate(180deg) }
++        img, video, canvas, iframe, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) }
++        [style*="background-image"] :is(img, video, canvas) { filter: none }`
++    document.documentElement.append(s)
++    addEventListener("DOMContentLoaded", () => {
++        const c = getComputedStyle(document.body).backgroundColor.match(/[\\d.]+/g).map(Number)
++        if (c[3] !== 0 && c[0] + c[1] + c[2] < 384) s.remove()
++    })
++}"""
 +
 +def engine():
 +    """the default browser's own search engine, as an address with {searchTerms} in it; Google when it can't be told"""
@@ -1273,10 +1565,32 @@ index 0000000..1b9f765
 +    host = url.split("/")[2]
 +    return url.replace("{searchTerms}", quote_plus(q[:300])) + next((v for k, v in DARK.items() if dark and k in host.split(".")), "")
 +
++# (the language picked on the translator's page the last time)
++SPOKEN = Path(GLib.get_user_state_dir()) / "quick-search-language"
++
++def translator(q):
++    """the translator's page for `q`: into the language picked there last, else the system's; what's in it already, into English"""
++    try: to = SPOKEN.read_text().strip()
++    except OSError: to = ""
++    if not re.fullmatch(r"[a-zA-Z-]{2,10}", to):
++        names = [os.environ.get(k, "")[:2] for k in ("LC_ALL", "LC_MESSAGES", "LANG", "LC_TIME", "LC_NUMERIC")]
++        to = next((n for n in names if re.fullmatch("[a-z]{2}", n) and n != "en"), "en")
++    if to in ("ru", "uk", "be", "bg", "sr", "mk") and 2 * len(re.findall("[\u0400-\u04ff]", q)) > len(re.findall(r"[^\W\d_]", q)): to = "en"
++    return f"https://translate.google.com/?sl=auto&tl={to}&op=translate&text=" + quote_plus(q.strip()[:1500])
++
++def lens(path):
++    """a page that hands the picture (made small) to Google Lens"""
++    try: b = subprocess.run([shutil.which("magick") or "convert", path + "[0]", "-auto-orient", "-background", "white", "-alpha", "remove", "-resize", "1000x1000>", "-strip", "-quality", "85", "jpg:-"], capture_output=True, timeout=20, check=True).stdout
++    except (OSError, subprocess.SubprocessError): b = Path(path).read_bytes()
++    return """<form method=post enctype=multipart/form-data action="https://lens.google.com/v3/upload"><input type=file name=encoded_image hidden></form><script>
++        const d = new DataTransfer(), f = document.forms[0]
++        d.items.add(new File([Uint8Array.from(atob("%s"), c => c.charCodeAt(0))], "a.jpg", {type: "image/jpeg"}))
++        f[0].files = d.files; f.submit()</script>""" % base64.b64encode(b).decode()
++
 +class App(Gtk.Application if WebKit else object):
 +    def __init__(self):
 +        super().__init__(application_id="monolith.QuickSearch", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
-+        self.win = None
++        self.win = self.view = None
 +
 +    def do_command_line(self, line):  # (one open already: it searches for the new one)
 +        *look, q = line.get_arguments()[1:7]
@@ -1290,12 +1604,24 @@ index 0000000..1b9f765
 +        elif not self.win.get_visible(): self.quit()
 +
 +    def go(self, q):
-+        self.entry.set_text(" ".join(q.split())[:300])
-+        self.view.load_uri(address(q, self.engine, self.dark))
++        _, how, what = q.split("\x1f", 2) if q.startswith("\x1f") else ("", "", q)
++        self.asked = ""
++        self.entry.set_text(Path(what).name if how == "picture" else " ".join(what.split())[:300])
++        if how == "picture":
++            try: self.view.load_html(lens(what), "https://lens.google.com/")
++            except OSError: pass
++        elif how == "translate": self.asked = translator(what); self.view.load_uri(self.asked)
++        else:
++            at = address(what, self.engine, self.dark)
++            self.light_up(at); self.view.load_uri(at)
 +        self.view.grab_focus()
 +
++    def light_up(self, uri):
++        """pages are told the system's theme; Google always the dark one"""
++        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.dark or "google" in (urlsplit(uri or "").hostname or "").split("."))
++
 +    def build(self, screen, bg, box, text, accent):
-+        def scheme(v): self.dark = is_dark(v, bg); Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.dark)
++        def scheme(v): self.dark = is_dark(v, bg); self.light_up(self.view.get_uri() if self.view else "")
 +        try:
 +            self.portal = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION, 0, None, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", None)
 +            scheme(self.portal.call_sync("ReadOne", GLib.Variant("(ss)", ("org.freedesktop.appearance", "color-scheme")), 0, 1000, None).unpack()[0])
@@ -1335,6 +1661,7 @@ index 0000000..1b9f765
 +        v = self.view = WebKit.WebView(network_session=session, vexpand=True, overflow=Gtk.Overflow.HIDDEN, css_classes=["page"])
 +        v.get_settings().set_enable_site_specific_quirks(False)  # (they'd call it a computer again on some sites, DuckDuckGo's too)
 +        v.get_settings().set_user_agent(PHONE)
++        v.get_user_content_manager().add_script(WebKit.UserScript.new(NIGHT, WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserScriptInjectionTime.START, None, None))
 +        c = Gdk.RGBA(); c.parse(bg); v.set_background_color(c)
 +        # (a link that wants a new window opens in this one)
 +        def new_window(_, action): v.load_request(action.get_request())
@@ -1357,6 +1684,14 @@ index 0000000..1b9f765
 +        bar = Gtk.ProgressBar()
 +        v.connect("notify::estimated-load-progress", lambda *_: bar.set_fraction(v.get_estimated_load_progress() % 1))
 +        v.connect("load-changed", lambda *_: back.set_sensitive(v.can_go_back()))
++        v.connect("load-changed", lambda *_: self.light_up(v.get_uri()))
++        def spoken(*_):
++            at = urlsplit(v.get_uri() or "")
++            to = parse_qs(at.query).get("tl", [""])[0]
++            if at.hostname != "translate.google.com" or not self.asked or not to or f"&tl={to}&" in self.asked: return
++            try: SPOKEN.parent.mkdir(parents=True, exist_ok=True); SPOKEN.write_text(to)
++            except OSError: pass
++        v.connect("notify::uri", spoken)
 +        card = Gtk.Box(orientation=1, spacing=6, css_classes=["card"])
 +        top = Gtk.Box(orientation=1, spacing=8)
 +        for x in Gtk.Box(halign=Gtk.Align.CENTER, css_classes=["grip"]), head: top.append(x)
@@ -1405,17 +1740,21 @@ index 0000000..1b9f765
 +    assert address("a", GOOGLE, False) == "https://www.google.com/search?q=a" == address("a", GOOGLE, True)
 +    assert address("http://x.y/z", GOOGLE, True) == "http://x.y/z"
 +    assert [is_dark(s, b) for s, b in ((1, "#ffffff"), (2, "#000000"), (0, "#15181c"), (0, "#f4f4f4"))] == [True, False, True, False]
++    SPOKEN = Path("/dev/null/none"); os.environ.update(LC_ALL="", LC_MESSAGES="", LANG="en_US.UTF-8", LC_TIME="uk_UA.UTF-8")
++    assert "&tl=uk&op=translate&text=good+day%26" in translator("good day&") and "&tl=en&" in translator("добрый день ok")
 +    print(engine())
 +elif __name__ == "__main__":
 +    q = "" if WebKit and not taken() else sys.stdin.read()
 +    if WebKit and (q.strip() or not taken()): App().run(["quick-search", *sys.argv[1:6], q])
++    elif q.startswith("\x1fpicture"): sys.exit("It needs WebKitGTK 6.0")
++    elif q.startswith("\x1f"): Gio.AppInfo.launch_default_for_uri(translator(q.split("\x1f", 2)[2]), None)
 +    elif q.strip(): Gio.AppInfo.launch_default_for_uri(address(q, engine(), False), None)
 diff --git a/monolith/native/bar/src/quicksearch.rs b/monolith/native/bar/src/quicksearch.rs
 new file mode 100644
-index 0000000..bd92aaa
+index 0000000..8a4b436
 --- /dev/null
 +++ b/monolith/native/bar/src/quicksearch.rs
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,74 @@
 +//! Quick access's mini browser: text dragged to the edge is searched for in a small window there.
 +//! A web page needs a web engine, so it's a program of its own (quicksearch.py, WebKitGTK).
 +
@@ -1461,6 +1800,10 @@ index 0000000..bd92aaa
 +        unused(READY.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, c)| c.id() == id));
 +    });
 +}
++
++/// how `what` is asked for when it isn't a search (quicksearch.py)
++pub fn translate(text: &str) -> String { format!("\x1ftranslate\x1f{text}") }
++pub fn picture(path: &std::path::Path) -> String { format!("\x1fpicture\x1f{}", path.display()) }
 +
 +/// the window on `output`, looking for `what`; one open already takes it
 +pub fn open(output: &str, colours: [Color; 4], what: &str) {
@@ -1563,6 +1906,71 @@ index 071772c..8dcaa8b 100644
              "draw" => draw(p, &mut lm, s, room, st, hover, &mut hits),
              _ => {}
          }
+diff --git a/monolith/native/bar/src/reader.rs b/monolith/native/bar/src/reader.rs
+index def2c5e..98173db 100644
+--- a/monolith/native/bar/src/reader.rs
++++ b/monolith/native/bar/src/reader.rs
+@@ -22,7 +22,7 @@ use tiny_skia::Pixmap;
+ pub struct Line { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub text: String }
+ 
+ /// a model: its id, PaddlePaddle's repository and the version of it, its size and checksum
+-struct Model { id: &'static str, repo: &'static str, rev: &'static str, size: u64, sum: &'static str }
++pub struct Model { pub id: &'static str, pub repo: &'static str, pub rev: &'static str, pub size: u64, pub sum: &'static str }
+ const MODELS: &[Model] = &[
+     Model { id: "find", repo: "PP-OCRv6_small_det_onnx", rev: "28fe5895c24fd108c19eb3e8479f4ab385fbfc62", size: 9880512, sum: "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e" },
+     Model { id: "main", repo: "PP-OCRv6_small_rec_onnx", rev: "b8f84f0b80c529de40b4fbb3544b84fa7233a513", size: 21159378, sum: "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634" },
+@@ -36,17 +36,17 @@ const MODELS: &[Model] = &[
+ /// the scripts with a model of their own, to pick from (Settings → Screenshots → Text to look for)
+ pub const SCRIPTS: &[(&str, &str)] = &[("korean", "Korean"), ("cyrillic", "Cyrillic"), ("greek", "Greek"), ("arabic", "Arabic"), ("hindi", "Hindi"), ("thai", "Thai")];
+ 
+-fn dir() -> PathBuf {
++pub fn dir() -> PathBuf {
+     let home = std::env::var("HOME").unwrap_or_default();
+     std::env::var("XDG_CACHE_HOME").ok().filter(|x| x.starts_with('/')).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(format!("{home}/.cache"))).join("monolith/reader")
+ }
+-fn file_in(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.onnx")) }
++pub fn file_in(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.onnx")) }
+ /// whether a model is here whole (its sum was looked at when it came)
+ fn there_in(dir: &Path, m: &Model) -> bool { std::fs::metadata(file_in(dir, m.id)).is_ok_and(|f| f.len() == m.size) }
+ fn there(id: &str) -> bool { MODELS.iter().find(|m| m.id == id).is_some_and(|m| there_in(&dir(), m)) }
+ /// the models among `ids` that are here by their size but not by their sum (damaged since they
+ /// came): thrown away, so they're fetched again. Which ones (#959)
+-fn damaged(dir: &Path, models: &[Model], ids: &[&str]) -> Vec<&'static str> {
++pub fn damaged(dir: &Path, models: &[Model], ids: &[&str]) -> Vec<&'static str> {
+     let bad = |m: &&Model| ids.contains(&m.id) && there_in(dir, m) && !std::fs::read(file_in(dir, m.id)).is_ok_and(|b| sha256(&b) == m.sum);
+     models.iter().filter(bad).map(|m| { let _ = std::fs::remove_file(file_in(dir, m.id)); m.id }).collect()
+ }
+@@ -103,7 +103,7 @@ impl Drop for Mine {
+ /// why models didn't come: their folder couldn't be made (the system's word for it), or the
+ /// fetch itself failed
+ #[derive(Debug, PartialEq)]
+-enum Short { Folder(String), Net }
++pub enum Short { Folder(String), Net }
+ impl Short {
+     fn say(&self) -> String {
+         match self {
+@@ -119,8 +119,10 @@ fn fetch(ids: &[&str], say: &dyn Fn(u32, u32)) -> Result<(), Short> { fetch_in(&
+ 
+ /// a model's file fetched to `part` (`far`: its bytes so far). Whether it came
+ fn curl(m: &Model, part: &Path, far: &dyn Fn(u64)) -> bool {
+-    let url = format!("https://huggingface.co/PaddlePaddle/{}/resolve/{}/inference.onnx", m.repo, m.rev);
+-    let Ok(mut c) = crate::net::curl().args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "10", "--max-time", "600", "--speed-limit", "1000", "--speed-time", "20", "-A", "Monolith", "-o"]).arg(part).arg(&url).stderr(Stdio::null()).spawn() else { return false };
++    curl_to(&format!("https://huggingface.co/PaddlePaddle/{}/resolve/{}/inference.onnx", m.repo, m.rev), part, far)
++}
++pub fn curl_to(url: &str, part: &Path, far: &dyn Fn(u64)) -> bool {
++    let Ok(mut c) = crate::net::curl().args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "10", "--max-time", "1800", "--speed-limit", "1000", "--speed-time", "20", "-A", "Monolith", "-o"]).arg(part).arg(url).stderr(Stdio::null()).spawn() else { return false };
+     loop {
+         far(std::fs::metadata(part).map_or(0, |f| f.len()));
+         match c.try_wait() { Ok(Some(s)) => return s.success(), Ok(None) => std::thread::sleep(std::time::Duration::from_millis(150)), Err(_) => return false }
+@@ -129,7 +131,7 @@ fn curl(m: &Model, part: &Path, far: &dyn Fn(u64)) -> bool {
+ 
+ /// `models`' ones named in `ids` fetched into `dir` by `get`, the ones that aren't there yet.
+ /// One that fails ends it: the ones that came before it stay, and are used (#960)
+-fn fetch_in(dir: &Path, models: &[Model], ids: &[&str], say: &dyn Fn(u32, u32), get: &dyn Fn(&Model, &Path, &dyn Fn(u64)) -> bool) -> Result<(), Short> {
++pub fn fetch_in(dir: &Path, models: &[Model], ids: &[&str], say: &dyn Fn(u32, u32), get: &dyn Fn(&Model, &Path, &dyn Fn(u64)) -> bool) -> Result<(), Short> {
+     // (what's here is looked at before anything is waited for. Every fetch stood behind one lock
+     // held for the whole list, up to ten minutes a model: a scan with its models here waited
+     // for the other languages to come (#958))
 diff --git a/monolith/native/bar/src/wconvert.rs b/monolith/native/bar/src/wconvert.rs
 index 0c96ac6..f66a7b5 100644
 --- a/monolith/native/bar/src/wconvert.rs

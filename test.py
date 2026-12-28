@@ -23,7 +23,22 @@ class Work(unittest.TestCase):
         if j.state != "done": raise e.Failed(j.error)
         return j.out
 
-    def test_photo_links(self):
+    def test_qr_codes_there_and_back(self):
+        t = "https://a.b/c?d=є&e=1"
+        self.assertEqual(e.code_in(e.code_of(t)), t)
+        with self.assertRaises(e.Failed): e.code_of("x" * 5000)
+        sh("magick", "-size", "50x50", "xc:red", self.d / "a.png"); self.assertEqual(e.code_in(self.d / "a.png"), "")
+
+    def test_background_by_model(self):
+        """only where it can: onnxruntime installed and the model fetched already"""
+        if not e.importlib.util.find_spec("onnxruntime") or e.size(Path(e.GLib.get_user_cache_dir()) / "edge-files/isnet.onnx") != e.MODEL_SIZE: self.skipTest("no model here")
+        f = self.d / "a.png"
+        sh("magick", "-size", "600x400", "gradient:skyblue-darkgreen", "-fill", "red", "-stroke", "black", "-draw", "circle 300,200 300,90", f)
+        out = self.do(e.cutout, f)
+        a = lambda at: float(subprocess.run(["magick", out, "-format", f"%[fx:p{{{at}}}.a]", "info:"], capture_output=True, text=True).stdout)
+        self.assertGreater(a("300,200"), 0.9); self.assertLess(a("10,10"), 0.1)
+
+    def test_links(self):
         import http.server, threading
         sh("magick", "-size", "8x8", "xc:red", self.d / "real.webp"); (self.d / "page.png").write_text("<html>")
         class H(http.server.SimpleHTTPRequestHandler):
@@ -35,12 +50,12 @@ class Work(unittest.TestCase):
         at, down = f"http://127.0.0.1:{s.server_port}/", self.d / "down"
         real, e.GLib = e.GLib, type("G", (), {"UserDirectory": e.GLib.UserDirectory, "get_user_special_dir": lambda *_: str(down)}); self.addCleanup(setattr, e, "GLib", real)
         (self.d / "a.png").write_bytes((self.d / "real.webp").read_bytes())
-        l = e.photos(at + "a.png?ex=1&\n")
+        l = e.linked(at + "a.png?ex=1&\n")
         self.assertEqual([p.name for p in e.fetch(l) + e.fetch(l)], ["a.webp", "a (2).webp"])
-        self.assertIsNone(e.fetch(e.photos(at + "a.png\n" + at + "page.png"))); self.assertIsNone(e.fetch(e.photos(at + "gone.png")))
+        self.assertIsNone(e.fetch(e.linked(at + "a.png\n" + at + "page.png"))); self.assertIsNone(e.fetch(e.linked(at + "gone.png")))
         self.assertEqual(sorted(p.name for p in down.iterdir()), ["a (2).webp", "a.webp"])
-        self.assertEqual(e.photos("http://a.b/..%2F..%2Fx%20y.JPG#z")[0][1], "_.._x y")
-        for t in "", "https://a.png", "https://a.b/c?f=x.png", "https://a.b/c.html", "file:///a/b.png", "see https://a.b/c.png", "https://a.b/1.png\nwords": self.assertEqual(e.photos(t), [], t)
+        self.assertEqual(e.linked("http://a.b/..%2F..%2Fx%20y.JPG#z")[0][1], "_.._x y")
+        for t in "", "https://a.png", "https://a.b/c?f=x.png", "https://a.b/c.html", "file:///a/b.png", "see https://a.b/c.png", "https://a.b/1.png\nwords": self.assertEqual(e.linked(t), [], t)
 
     def test_organize_and_back(self):
         d = self.d; (d / "Pictures").mkdir()
@@ -67,8 +82,8 @@ class Work(unittest.TestCase):
         out = self.do(e.cutout, b)
         px = subprocess.check_output([e.MAGICK, str(out), "-format", "%w %h %[fx:p{2,2}.a] %[fx:p{100,100}.a]", "info:"], text=True)
         self.assertEqual(px.split(), ["200", "200", "0", "1"])
-        for w in e.cutout, e.fit(e.DISCORD):
-            with self.assertRaises(e.Failed): self.do(w, a)
+        for w, f in (e.cutout, out), (e.fit(e.DISCORD), a):
+            with self.assertRaises(e.Failed): self.do(w, f)
         self.assertEqual(self.do(e.convert("jpg"), a).suffix, ".jpg")
         joined = self.do(e.pdf, a, b); self.do(e.pdf, joined, joined)
         self.assertEqual([self.do(e.pack, a, b).name for _ in "12"], ["Archive.zip", "Archive (2).zip"])

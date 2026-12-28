@@ -3,7 +3,7 @@
 """edge-files: drag files to the right edge of the screen, a menu comes out: compress, fit under
 Discord's limit, convert, trim, remove a background, pin a picture over your windows...
 Results are saved beside the original, never over a file."""
-import ctypes, http.client, itertools, json, os, queue, re, shutil, signal, subprocess, sys, tempfile, threading, urllib.request
+import ctypes, hashlib, http.client, importlib.util, itertools, json, os, queue, re, shutil, signal, subprocess, sys, tempfile, threading, urllib.request
 from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
@@ -66,40 +66,73 @@ def beside(f):
     d.mkdir(parents=True, exist_ok=True)
     return d
 
-# ── photos by their links ──
+# ── files by their links ──
 
-PHOTOS = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "webp": "webp", "gif": "gif", "avif": "avif", "bmp": "bmp", "heic": "heic"}
+LINKED = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif", "avif": "image/avif", "bmp": "image/bmp", "heic": "image/heic",
+          "mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm", "mov": "video/quicktime", "mkv": "video/x-matroska"}
 
-def photos(text):
-    """links to pictures and nothing else (told by how the address ends): each with a name for its file"""
+def linked(text):
+    """links to pictures or videos and nothing else (told by how the address ends): each with a name for its file"""
     out = []
     for l in (l.strip() for l in text.splitlines()):
         if not l or l.startswith("#"): continue
         m = re.fullmatch(r"https?://[^/?#\s]+/(?:[^?#\s]*/)?([^/?#\s]*)\.(\w+)(?:[?#]\S*)?", l)
-        if not m or m[2].lower() not in PHOTOS: return []
-        out.append((l, re.sub(r"[/\x00-\x1f\x7f]", "_", unquote(m[1])).lstrip(".").strip() or "photo"))
+        if not m or m[2].lower() not in LINKED: return []
+        out.append((l, re.sub(r"[/\x00-\x1f\x7f]", "_", unquote(m[1])).lstrip(".").strip() or "file"))
     return out if len(out) <= 20 else []
 
 def fetch(links):
-    """the pictures saved in Downloads; None when one can't be had (nothing is left behind then)"""
+    """the files saved in Downloads; None when one can't be had (nothing is left behind then)"""
     folder, got = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or Path.home()), []
-    tmp = folder / f".edge-files-photo-{os.getpid()}-{threading.get_ident()}"
+    tmp = folder / f".edge-files-link-{os.getpid()}-{threading.get_ident()}"
     try:
         folder.mkdir(parents=True, exist_ok=True)
         for url, stem in links:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "edge-files"}), timeout=15) as r, open(tmp, "wb") as f:
                 # (what the server says it is, not what the address does: a "png" may come as webp)
-                e = next((e for e, t in PHOTOS.items() if r.headers.get_content_type() == "image/" + t), None)
-                if not e: raise ValueError("not a picture")
+                e = next((e for e, t in LINKED.items() if r.headers.get_content_type() == t), None)
+                if not e: raise ValueError("neither a picture nor a video")
                 while b := r.read(1 << 20):
                     f.write(b)
-                    if f.tell() > 100 << 20: raise ValueError("too big")
+                    if f.tell() > 1 << 30: raise ValueError("too big")
             if not size(tmp): raise ValueError("empty")
             got.append(place(tmp, folder, stem, e))
         return got
     except (OSError, ValueError, http.client.HTTPException):
         for f in got: f.unlink(missing_ok=True)
     finally: tmp.unlink(missing_ok=True)
+
+# ── QR codes, the phone ──
+
+def code_in(f):
+    """what the QR code on a picture says"""
+    try: return subprocess.run(["zbarimg", "-q", "--raw", "-Sdisable", "-Sqrcode.enable", first(f)], capture_output=True, timeout=20).stdout.decode(errors="replace").strip()
+    except (OSError, subprocess.TimeoutExpired): return ""
+def code_of(text):
+    """a QR code of `text`, as a picture"""
+    to = Path(GLib.get_user_runtime_dir()) / "edge-files-qr.png"
+    try: subprocess.run(["qrencode", "-s", "10", "-m", "3", "-o", to], input=text.strip().encode(), check=True, capture_output=True)
+    except OSError: raise Failed("Needs qrencode, which isn't installed")
+    except subprocess.CalledProcessError: raise Failed("It's too long for a QR code")
+    return to
+
+def phone():
+    """LocalSend's command, however it's installed here: what goes before the files and after them"""
+    name = "org.localsend.localsend_app"
+    for p in "localsend", "localsend_app":
+        if shutil.which(p): return [p], []
+    if any((d / "flatpak/app" / name).is_dir() for d in (Path("/var/lib"), Path.home() / ".local/share")): return ["flatpak", "run", "--file-forwarding", name, "@@"], ["@@"]
+
+def carried(w, files):
+    """`w` can be dragged out: the files go where it's let go of"""
+    d = Gtk.DragSource(actions=Gdk.DragAction.COPY)
+    d.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(Gdk.FileList.new_from_list([Gio.File.new_for_path(str(f)) for f in l])) if (l := files()) else None)
+    app = Gio.Application.get_default()
+    def moving(on): app.dragging = on; app.leave()
+    d.connect("drag-begin", lambda *_: moving(True))
+    d.connect("drag-end", lambda *_: moving(False))
+    w.add_controller(d)
+    w.set_cursor_from_name("grab")
 
 # ── jobs: one at a time ──
 
@@ -271,8 +304,48 @@ def mute(job):
     f = job.files[0]
     return make(job, f"{f.stem} (no sound)", ext(f), lambda t: ffmpeg(job, f, t, ["-map", "0:v:0", "-c", "copy", "-an"]))
 
+# (IS-Net, Apache-2.0, as the rembg project publishes it: fetched once, 179 MB)
+MODEL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx"
+MODEL_SUM, MODEL_SIZE = "60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a", 178648008
+
+def model(job):
+    f = Path(GLib.get_user_cache_dir()) / "edge-files/isnet.onnx"
+    if size(f) == MODEL_SIZE: return f
+    f.parent.mkdir(parents=True, exist_ok=True)
+    part, h = f.with_suffix(f".{os.getpid()}.part"), hashlib.sha256()
+    was, job.doing = job.doing, "Getting the background remover"
+    try:
+        with urllib.request.urlopen(MODEL, timeout=20) as r, open(part, "wb") as o:
+            while b := r.read(1 << 20):
+                if job.stopped: raise Failed("Stopped")
+                o.write(b); h.update(b); job.progress(min(1, o.tell() / MODEL_SIZE))
+        if h.hexdigest() != MODEL_SUM: raise Failed("The background remover came damaged, try again")
+        part.rename(f)
+        return f
+    except (OSError, http.client.HTTPException): raise Failed("The background remover couldn't be fetched. Is this PC online?")
+    finally: part.unlink(missing_ok=True); job.doing = was; job.progress(None)
+
+def look(net, rgb, gray):
+    """edge-files cutout MODEL IN OUT, a process of its own (its memory goes with it): how much each of IN's 1024 × 1024 pixels belongs to what the picture is of"""
+    import numpy, onnxruntime
+    x = numpy.fromfile(rgb, numpy.uint8).reshape(1024, 1024, 3).astype(numpy.float32)
+    x = (x / max(1, x.max()) - 0.5).transpose(2, 0, 1)[None]
+    s = onnxruntime.InferenceSession(net, providers=["CPUExecutionProvider"])
+    y = s.run([s.get_outputs()[0].name], {s.get_inputs()[0].name: x})[0].reshape(1024, 1024)
+    ((y - y.min()) / max(1e-6, y.max() - y.min()) * 255).astype(numpy.uint8).tofile(gray)
+
+def by_model(job, f, t):
+    if not importlib.util.find_spec("onnxruntime"): raise Failed("Needs python-onnxruntime for a background like this")
+    net = model(job)
+    with tempfile.TemporaryDirectory() as d:
+        rgb, gray = f"{d}/a.rgb", f"{d}/a.gray"
+        side = job.run(MAGICK, first(f), "-auto-orient", "-format", "%wx%h", "info:").strip()
+        job.run(MAGICK, first(f), "-auto-orient", "-background", "white", "-alpha", "remove", "-colorspace", "sRGB", "-type", "TrueColor", "-resize", "1024x1024!", "-depth", "8", rgb)
+        job.run("nice", "-n", "10", sys.executable, Path(__file__).resolve(), "cutout", net, rgb, gray)
+        job.run(MAGICK, first(f), "-auto-orient", "-colorspace", "sRGB", "(", "-size", "1024x1024", "-depth", "8", gray, "-resize", side + "!", ")", "-alpha", "off", "-compose", "CopyOpacity", "-composite", t)
+
 def cutout(job):
-    # shortcut: one plain colour touching the edges only, a segmentation model for photos
+    # (one plain colour all round: ImageMagick takes it, exact and at once. Anything else: the model)
     f = job.files[0]
     def work(t):
         corners = [f"p{{{x},{y}}}" for x in ("0", "w-1") for y in ("0", "h-1")]
@@ -280,7 +353,7 @@ def cutout(job):
         v = [int(float(x)) for x in job.run(MAGICK, first(f), "-auto-orient", "-format", fmt, "info:").split()]
         c = [v[i:i + 4] for i in range(0, 16, 4)]
         if any(x[3] < 250 for x in c): raise Failed("It has no background already")
-        if any(abs(x[i] - c[0][i]) > 24 for x in c for i in range(3)): raise Failed("Works on a plain, one-colour background only")
+        if any(abs(x[i] - c[0][i]) > 24 for x in c for i in range(3)): return by_model(job, f, t)
         job.run(MAGICK, first(f), "-auto-orient", "-bordercolor", "rgb({},{},{})".format(*c[0]), "-border", "1", "-alpha", "set", "-fuzz", "9%", "-fill", "none", "-floodfill", "+0+0", "rgb({},{},{})".format(*c[0]), "-shave", "1x1", t)
     return make(job, f"{f.stem} (no background)", "png", work)
 
@@ -418,6 +491,7 @@ class Row(Gtk.Box):
         self.stop = button("window-close", "Stop", job.stop, "flat")
         self.open = button("folder-open", "Open the folder", self.show_it, "flat")
         self.append(self.stop); self.append(self.open)
+        carried(col, lambda: [job.out] if job.state == "done" and job.out.exists() else [])
         job.changed = lambda: GLib.idle_add(self.update)
         self.update()
 
@@ -503,7 +577,7 @@ class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="io.github.qwerxd100.EdgeFiles")
         self.files, self.page, self.secs, self.turn, self.strips, self.monitor = [], "main", 0, 0, [], None
-        self.jobs, self.panel, self.leaving, self.ready = queue.Queue(), None, 0, None
+        self.jobs, self.panel, self.leaving, self.ready, self.dragging, self.qr = queue.Queue(), None, 0, None, False, ""
 
     def do_activate(self):
         if self.panel: return self.show()  # (started again: the menu)
@@ -514,7 +588,14 @@ class App(Gtk.Application):
         self.panel = Gtk.ApplicationWindow(application=self, title="Files", default_width=430, css_classes=["edge"])
         box = Gtk.Box(orientation=1, spacing=12, css_classes=["panel"] if self.edge else ["panel", "window"], width_request=430)
         self.top, self.rows = Gtk.Box(orientation=1, spacing=10), Gtk.Box(orientation=1, spacing=6)
-        for w in label("Files", "title"), self.top, self.rows: box.append(w)
+        # (text held over it: what else can be done with it, by where it's let go of)
+        self.zones, self.zone = Gtk.Box(orientation=1, spacing=10, visible=False), None
+        for how, icon, name in ("translate", "preferences-desktop-locale", "Translate"), ("qr", "scanner", "Make a QR code"):
+            z = Gtk.Box(orientation=1, spacing=10, valign=Gtk.Align.FILL, css_classes=["card", "drop"])
+            z.how = how
+            z.append(Gtk.Image(icon_name=icon + "-symbolic", pixel_size=28)); z.append(Gtk.Label(label=name))
+            self.zones.append(z)
+        for w in label("Files", "title"), self.top, self.zones, self.rows: box.append(w)
         self.panel.set_child(box)
         self.takes_files(self.panel)
         threading.Thread(target=self.worker, daemon=True).start()
@@ -556,38 +637,67 @@ class App(Gtk.Application):
     def takes_files(self, w, monitor=None):
         d = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         d.set_gtypes([Gdk.FileList, str])
+        def is_words():
+            # (a link dragged from a page comes as a list too, with the page's own kinds beside it)
+            kinds = d.get_current_drop().get_formats()
+            return any(map(kinds.contain_mime_type, ("text/html", "text/x-moz-url"))) or not kinds.contain_mime_type("text/uri-list")
         def over(on):
+            words = on and is_words()
+            self.zones.set_visible(words); self.rows.set_visible(not words)
+            if self.edge: self.panel.set_default_size(430, 1)  # (as tall as what's in it)
+            zone = self.zone
+            light(None)
+            if not on: self.zone = zone  # (GTK says it left before it says it was let go of)
             if self.files: return
-            words = on and d.get_current_drop() and not d.get_current_drop().get_formats().contain_mime_type("text/uri-list")
-            self.hint.set_label("Let go to search or get a photo" if words else "Let go" if on else HINT)
+            self.hint.set_label("Search, or get a linked file" if words else "Let go" if on else HINT)
             self.drop.add_css_class("over") if on else self.drop.remove_css_class("over")
+        def light(zone):
+            self.zone = zone and zone.how
+            for z in self.zones: z.add_css_class("over") if z is zone else z.remove_css_class("over")
+            if not self.files and self.zones.get_visible(): self.drop.remove_css_class("over") if zone else self.drop.add_css_class("over")
+        def motion(_, x, y):
+            if self.zones.get_visible() and w is self.panel:
+                zone = next((z for z in self.zones if (b := z.compute_bounds(w)[1]).get_x() <= x <= b.get_x() + b.get_width() and b.get_y() <= y <= b.get_y() + b.get_height()), None)
+                if (zone and zone.how) != self.zone: light(zone)
+            return Gdk.DragAction.COPY
         def enter(*_):
+            if d.get_current_drop().get_drag(): return 0  # (its own, on the way out)
             if monitor: self.show(monitor)
             self.stay(); over(True)
-            kinds = d.get_current_drop().get_formats()
-            # (a link dragged from a page comes as a list too, with the page's own kinds beside it)
-            if any(map(kinds.contain_mime_type, ("text/html", "text/x-moz-url"))) or not kinds.contain_mime_type("text/uri-list"): self.browser(monitor)
+            if is_words(): self.browser(monitor)
             return Gdk.DragAction.COPY
         def leave(*_): over(False); self.leave()
         d.connect("enter", enter)
+        d.connect("motion", motion)
         d.connect("leave", leave)
-        d.connect("drop", lambda _, v, *a: self.dropped(v, monitor))
+        def drop(_, v, *a):
+            zone = self.zone
+            over(False)
+            return self.dropped(v, monitor, zone)
+        d.connect("drop", drop)
         w.add_controller(d)
 
-    def dropped(self, v, monitor):
+    def dropped(self, v, monitor, zone=None):
         """files are held; a link or text is looked up in the mini browser"""
         uris = [f.get_uri() for f in v.get_files()] if isinstance(v, Gdk.FileList) else [l.strip() for l in v.splitlines()]
         files = [Path(p) for u in uris if u.startswith("file://") and (p := Gio.File.new_for_uri(u).get_path())]
         if files: return self.take(files)
         what = next((u for u in uris if u.startswith(("https://", "http://"))), "") if isinstance(v, Gdk.FileList) else v.strip()
+        # (that character says how it's looked up: never the other app's to say)
+        what = what.replace("\x1f", " ").strip()
         if not what: return False
-        links = photos("\n".join(uris))
+        if zone == "translate": return self.search(f"\x1ftranslate\x1f{what}", monitor)
+        if zone == "qr":
+            try: self.pin([code_of(what)])
+            except Failed as e: self.tell("No QR code", str(e))
+            return True
+        links = linked("\n".join(uris))
         if links: self.fetch(links, lambda: self.search(what, monitor)); return True
         return self.search(what, monitor)
 
     def fetch(self, links, failed):
         self.let_go()
-        self.hint.set_label("Getting the photo…")
+        self.hint.set_label("Getting the file…")
         def work(turn=self.turn):
             got = fetch(links)
             def done():
@@ -598,7 +708,12 @@ class App(Gtk.Application):
             GLib.idle_add(done)
         threading.Thread(target=work, daemon=True).start()
 
-    def search(self, what, monitor):
+    def tell(self, what, more):
+        n = Gio.Notification.new(what)
+        n.set_body(more)
+        self.send_notification(None, n)
+
+    def search(self, what, monitor=None):
         p, self.ready = self.browser(monitor), None
         try: p.stdin.write(what[:2000].encode()); p.stdin.close()
         except BrokenPipeError: return False
@@ -625,13 +740,19 @@ class App(Gtk.Application):
         self.stay()
         def gone():
             self.leaving = 0
+            if self.dragging: return
             if not self.mouse.contains_pointer(): self.panel.set_visible(False)
         self.leaving = GLib.timeout_add(700, gone)
 
     def take(self, files):
         files = [f for f in dict.fromkeys(files) if f.exists()]
         if not files: return False
-        self.files, self.page, self.secs, self.turn = files, "main", 0, self.turn + 1
+        self.files, self.page, self.secs, self.turn, self.qr = files, "main", 0, self.turn + 1, ""
+        if len(files) == 1 and kind(files[0]) == "picture":
+            def read(f=files[0], turn=self.turn):
+                t = code_in(f)
+                if t: GLib.idle_add(lambda: turn == self.turn and (setattr(self, "qr", t), self.render()) and None)
+            threading.Thread(target=read, daemon=True).start()
         if len(files) == 1 and kind(files[0]) in ("video", "sound"):
             def look(f=files[0], turn=self.turn):
                 s = int(length(f))
@@ -643,7 +764,7 @@ class App(Gtk.Application):
     def paste(self):
         try: s, t = (subprocess.run(["wl-paste", "-n", "-t", k], capture_output=True, text=True, errors="replace", timeout=3).stdout for k in ("text/uri-list", "text/plain"))
         except (OSError, subprocess.TimeoutExpired): return
-        if links := photos(s or t): return self.fetch(links, lambda: self.hint.set_label("Couldn't get the photo"))
+        if links := linked(s or t): return self.fetch(links, lambda: self.hint.set_label("Couldn't get the file"))
         self.take([Path(p) for u in s.split() if (p := Gio.File.new_for_uri(u).get_path())])
 
     # what can be done
@@ -659,15 +780,22 @@ class App(Gtk.Application):
         while True: self.jobs.get().go()
     def finished(self, row):
         if not self.panel.get_visible() and row.job.state != "stopped":
-            n = Gio.Notification.new(row.said()[0])
-            n.set_body(row.said()[1])
-            self.send_notification(None, n)
+            self.tell(*row.said())
         old = [r for r in self.rows if r.over]
         for r in old[4:]: self.rows.remove(r)
     def go(self, page): self.page = page; self.render()
     def let_go(self): self.files = []; self.turn += 1; self.go("main")
-    def pin(self):
-        for f in self.files:
+    def open_code(self):
+        self.panel.get_clipboard().set(self.qr)
+        self.tell("The QR code is copied", self.qr)
+        if self.qr.startswith(("https://", "http://")): self.search(self.qr.replace("\x1f", " "))
+
+    def send(self):
+        before, after = phone()
+        subprocess.Popen([*before, *self.files, *after], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def pin(self, files=None):
+        for f in files or self.files:
             try: Pin(self, f, self.monitor or Gdk.Display.get_default().get_monitors()[0])
             except GLib.Error as e: print(f"{f}: {e.message}", file=sys.stderr)
 
@@ -685,6 +813,8 @@ class App(Gtk.Application):
             if not gif: a.append(("edit-find", "Get the text", lambda: job("Reading text", text)))
             if self.edge: a.append(("view-pin", "Pin on screen", self.pin))
             a.append(("x-office-document", "To PDF", lambda: job("Making a PDF", pdf, True)))
+            if one: a.append(("image-x-generic", "Find it online", lambda: self.search(f"\x1fpicture\x1f{self.files[0]}")))
+            if self.qr: a.append(("scanner", "Open the QR code", self.open_code))
         if k in ("video", "sound") and one and self.secs > 1: a.append(("edit-cut", "Trim", lambda: self.go("trim")))
         if k == "video":
             a.append(("audio-x-generic", "Get the sound", lambda: job("Getting the sound", convert("mp3"))))
@@ -696,6 +826,7 @@ class App(Gtk.Application):
             if plan(self.files[0]): a.append(("folder", "Organize", lambda: self.go("organize")))
             if str(self.files[0]) in journal(): a.append(("edit-undo", "Undo organizing", lambda: job("Putting files back", undo)))
         a.append(("package-x-generic", "Pack into ZIP", lambda: job("Packing files", pack, True)))
+        if phone(): a.append(("phone", "Send to phone", self.send))
         return a
 
     def grid(self, l, cols=2):
@@ -715,7 +846,7 @@ class App(Gtk.Application):
         head, col = Gtk.Box(spacing=8, css_classes=["card"]), Gtk.Box(orientation=1, hexpand=True)
         col.append(label(f.name if one else f"{len(self.files)} files"))
         col.append(label("Folder" if one and f.is_dir() else human(sum(size(x) for x in self.files if x.is_file())), "dim"))
-        head.append(col)
+        head.append(col); carried(col, lambda: self.files)
         if not one: head.append(button(None, "View all", lambda: self.go("main" if self.page == "all" else "all")))
         head.append(button("window-close", "Let go", self.let_go, "flat"))
         self.top.append(head)
@@ -754,5 +885,6 @@ class App(Gtk.Application):
             self.top.append(button("folder", "Organize", lambda: self.do_job("Organizing", organize), "main"))
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["cutout"]: sys.exit(look(*sys.argv[2:]))
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     sys.exit(App().run([]))

@@ -1,9 +1,10 @@
 # Quick access's mini browser: what was dragged to the edge, searched for in a small window there
 # (arguments: SCREEN BACKGROUND BOX TEXT ACCENT. What to look for comes on stdin, up to its end: started while
-# something is still dragged, it's ready by the time it's let go. Nothing came: it ends, never seen)
-import ctypes, json, re, subprocess, sys, threading
+# something is still dragged, it's ready by the time it's let go. Nothing came: it ends, never seen.
+# "\x1ftranslate\x1f" before it: translated instead; "\x1fpicture\x1f": a picture's path, looked up by what's in it)
+import base64, ctypes, json, os, re, shutil, subprocess, sys, threading
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import parse_qs, quote_plus, urlsplit
 try: ctypes.CDLL("libgtk4-layer-shell.so.0")  # (before GTK loads libwayland)
 except OSError: pass
 import gi
@@ -23,8 +24,20 @@ GOOGLE = "https://www.google.com/search?q={searchTerms}"
 # (browsers built on Chromium keep their settings alike: the .desktop name's start, the folder in ~/.config or in the Flatpak's own)
 BROWSERS = {"helium": "net.imput.helium", "google-chrome": "google-chrome", "chromium": "chromium", "brave": "BraveSoftware/Brave-Browser", "vivaldi": "vivaldi", "microsoft-edge": "microsoft-edge",
             "com.google.Chrome": "google-chrome", "org.chromium.Chromium": "chromium", "com.brave.Browser": "BraveSoftware/Brave-Browser", "com.vivaldi.Vivaldi": "vivaldi", "com.microsoft.Edge": "microsoft-edge"}
-# (light unless told, whatever the system says. Google's phone page can't be told)
+# (light unless told, whatever the system says)
 DARK = {"duckduckgo": "&kae=d"}
+# (Google mostly sends a light page whatever it's told: turned dark here, pictures as they were)
+NIGHT = """if (location.hostname.split(".").includes("google")) {
+    const s = document.createElement("style")
+    s.textContent = `html { background: #fff; filter: invert(.88) hue-rotate(180deg) }
+        img, video, canvas, iframe, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) }
+        [style*="background-image"] :is(img, video, canvas) { filter: none }`
+    document.documentElement.append(s)
+    addEventListener("DOMContentLoaded", () => {
+        const c = getComputedStyle(document.body).backgroundColor.match(/[\\d.]+/g).map(Number)
+        if (c[3] !== 0 && c[0] + c[1] + c[2] < 384) s.remove()
+    })
+}"""
 
 def engine():
     """the default browser's own search engine, as an address with {searchTerms} in it; Google when it can't be told"""
@@ -52,10 +65,32 @@ def address(q, url, dark):
     host = url.split("/")[2]
     return url.replace("{searchTerms}", quote_plus(q[:300])) + next((v for k, v in DARK.items() if dark and k in host.split(".")), "")
 
+# (the language picked on the translator's page the last time)
+SPOKEN = Path(GLib.get_user_state_dir()) / "quick-search-language"
+
+def translator(q):
+    """the translator's page for `q`: into the language picked there last, else the system's; what's in it already, into English"""
+    try: to = SPOKEN.read_text().strip()
+    except OSError: to = ""
+    if not re.fullmatch(r"[a-zA-Z-]{2,10}", to):
+        names = [os.environ.get(k, "")[:2] for k in ("LC_ALL", "LC_MESSAGES", "LANG", "LC_TIME", "LC_NUMERIC")]
+        to = next((n for n in names if re.fullmatch("[a-z]{2}", n) and n != "en"), "en")
+    if to in ("ru", "uk", "be", "bg", "sr", "mk") and 2 * len(re.findall("[\u0400-\u04ff]", q)) > len(re.findall(r"[^\W\d_]", q)): to = "en"
+    return f"https://translate.google.com/?sl=auto&tl={to}&op=translate&text=" + quote_plus(q.strip()[:1500])
+
+def lens(path):
+    """a page that hands the picture (made small) to Google Lens"""
+    try: b = subprocess.run([shutil.which("magick") or "convert", path + "[0]", "-auto-orient", "-background", "white", "-alpha", "remove", "-resize", "1000x1000>", "-strip", "-quality", "85", "jpg:-"], capture_output=True, timeout=20, check=True).stdout
+    except (OSError, subprocess.SubprocessError): b = Path(path).read_bytes()
+    return """<form method=post enctype=multipart/form-data action="https://lens.google.com/v3/upload"><input type=file name=encoded_image hidden></form><script>
+        const d = new DataTransfer(), f = document.forms[0]
+        d.items.add(new File([Uint8Array.from(atob("%s"), c => c.charCodeAt(0))], "a.jpg", {type: "image/jpeg"}))
+        f[0].files = d.files; f.submit()</script>""" % base64.b64encode(b).decode()
+
 class App(Gtk.Application if WebKit else object):
     def __init__(self):
         super().__init__(application_id="monolith.QuickSearch", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
-        self.win = None
+        self.win = self.view = None
 
     def do_command_line(self, line):  # (one open already: it searches for the new one)
         *look, q = line.get_arguments()[1:7]
@@ -69,12 +104,24 @@ class App(Gtk.Application if WebKit else object):
         elif not self.win.get_visible(): self.quit()
 
     def go(self, q):
-        self.entry.set_text(" ".join(q.split())[:300])
-        self.view.load_uri(address(q, self.engine, self.dark))
+        _, how, what = q.split("\x1f", 2) if q.startswith("\x1f") else ("", "", q)
+        self.asked = ""
+        self.entry.set_text(Path(what).name if how == "picture" else " ".join(what.split())[:300])
+        if how == "picture":
+            try: self.view.load_html(lens(what), "https://lens.google.com/")
+            except OSError: pass
+        elif how == "translate": self.asked = translator(what); self.view.load_uri(self.asked)
+        else:
+            at = address(what, self.engine, self.dark)
+            self.light_up(at); self.view.load_uri(at)
         self.view.grab_focus()
 
+    def light_up(self, uri):
+        """pages are told the system's theme; Google always the dark one"""
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.dark or "google" in (urlsplit(uri or "").hostname or "").split("."))
+
     def build(self, screen, bg, box, text, accent):
-        def scheme(v): self.dark = is_dark(v, bg); Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", self.dark)
+        def scheme(v): self.dark = is_dark(v, bg); self.light_up(self.view.get_uri() if self.view else "")
         try:
             self.portal = Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION, 0, None, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", None)
             scheme(self.portal.call_sync("ReadOne", GLib.Variant("(ss)", ("org.freedesktop.appearance", "color-scheme")), 0, 1000, None).unpack()[0])
@@ -114,6 +161,7 @@ class App(Gtk.Application if WebKit else object):
         v = self.view = WebKit.WebView(network_session=session, vexpand=True, overflow=Gtk.Overflow.HIDDEN, css_classes=["page"])
         v.get_settings().set_enable_site_specific_quirks(False)  # (they'd call it a computer again on some sites, DuckDuckGo's too)
         v.get_settings().set_user_agent(PHONE)
+        v.get_user_content_manager().add_script(WebKit.UserScript.new(NIGHT, WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserScriptInjectionTime.START, None, None))
         c = Gdk.RGBA(); c.parse(bg); v.set_background_color(c)
         # (a link that wants a new window opens in this one)
         def new_window(_, action): v.load_request(action.get_request())
@@ -136,6 +184,14 @@ class App(Gtk.Application if WebKit else object):
         bar = Gtk.ProgressBar()
         v.connect("notify::estimated-load-progress", lambda *_: bar.set_fraction(v.get_estimated_load_progress() % 1))
         v.connect("load-changed", lambda *_: back.set_sensitive(v.can_go_back()))
+        v.connect("load-changed", lambda *_: self.light_up(v.get_uri()))
+        def spoken(*_):
+            at = urlsplit(v.get_uri() or "")
+            to = parse_qs(at.query).get("tl", [""])[0]
+            if at.hostname != "translate.google.com" or not self.asked or not to or f"&tl={to}&" in self.asked: return
+            try: SPOKEN.parent.mkdir(parents=True, exist_ok=True); SPOKEN.write_text(to)
+            except OSError: pass
+        v.connect("notify::uri", spoken)
         card = Gtk.Box(orientation=1, spacing=6, css_classes=["card"])
         top = Gtk.Box(orientation=1, spacing=8)
         for x in Gtk.Box(halign=Gtk.Align.CENTER, css_classes=["grip"]), head: top.append(x)
@@ -184,8 +240,12 @@ if sys.argv[1:] == ["test"]:
     assert address("a", GOOGLE, False) == "https://www.google.com/search?q=a" == address("a", GOOGLE, True)
     assert address("http://x.y/z", GOOGLE, True) == "http://x.y/z"
     assert [is_dark(s, b) for s, b in ((1, "#ffffff"), (2, "#000000"), (0, "#15181c"), (0, "#f4f4f4"))] == [True, False, True, False]
+    SPOKEN = Path("/dev/null/none"); os.environ.update(LC_ALL="", LC_MESSAGES="", LANG="en_US.UTF-8", LC_TIME="uk_UA.UTF-8")
+    assert "&tl=uk&op=translate&text=good+day%26" in translator("good day&") and "&tl=en&" in translator("добрый день ok")
     print(engine())
 elif __name__ == "__main__":
     q = "" if WebKit and not taken() else sys.stdin.read()
     if WebKit and (q.strip() or not taken()): App().run(["quick-search", *sys.argv[1:6], q])
+    elif q.startswith("\x1fpicture"): sys.exit("It needs WebKitGTK 6.0")
+    elif q.startswith("\x1f"): Gio.AppInfo.launch_default_for_uri(translator(q.split("\x1f", 2)[2]), None)
     elif q.strip(): Gio.AppInfo.launch_default_for_uri(address(q, engine(), False), None)

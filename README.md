@@ -9,19 +9,25 @@ For Linux on Wayland.
 - **Make it fit** under 20 MB (Discord) or 18 MB (email)
 - **Convert** between common picture, video and sound formats
 - **Trim** a clip, take the sound out of it or remove the sound
-- **Remove a background**, if it's one plain colour
+- **Remove a background**: a plain colour at once, anything else with a model that runs on your computer
 - **Get the text** out of a picture or a PDF, copied and saved
 - **Pin a picture** over your windows: drag to move, wheel to zoom, double-click to close
 - **PDF and ZIP**: pictures to PDF, PDFs joined, anything packed
+- **Send to phone** through LocalSend
+- **Find a picture online** with Google Lens, or open the QR code on it
 - **Organize a folder** into Pictures, Documents and so on, with undo
+
+The file held, and each result, can be dragged out of the menu into another window.
 
 Drag selected text there instead, and a small browser opens with your default browser's search engine and
 your system's dark or light theme. It can be moved by its top, and keeps nothing once it's closed.
-A dragged link opens there as a page. A link to a picture (`.png`, `.jpg`, `.webp`...) is saved in Downloads
+Let the text go on **Translate** for Google Translate, or on **Make a QR code**. The language is your system's until you
+pick another on the page.
+A dragged link opens there as a page. A link to a picture or a video (`.png`, `.jpg`, `.mp4`...) is saved in Downloads
 and held like a dropped file instead.
 
-Results are saved beside the original and never over another file. Everything but the search and
-getting a linked picture runs on your computer.
+Results are saved beside the original and never over another file. Everything but the search, the translation
+and getting a linked file runs on your computer. **Find it online sends the picture to Google**, only when you press it.
 Only Organize moves your files. It refuses your home folder and code projects.
 
 There are two versions.
@@ -31,7 +37,7 @@ There are two versions.
 Python, no build. Install what it needs, for example on Arch:
 
 ```bash
-sudo pacman -S --needed gtk4 gtk4-layer-shell python-gobject python-cairo ffmpeg imagemagick 7zip ghostscript poppler tesseract tesseract-data-eng wl-clipboard webkitgtk-6.0 xdg-utils
+sudo pacman -S --needed gtk4 gtk4-layer-shell python-gobject python-cairo ffmpeg imagemagick 7zip ghostscript poppler tesseract tesseract-data-eng wl-clipboard webkitgtk-6.0 xdg-utils zbar qrencode python-onnxruntime-cpu
 ```
 
 Then:
@@ -46,11 +52,13 @@ start `graphical-session.target`, run `edge-files` from its autostart instead.
 `./install.sh remove` takes it away.
 
 Without ffmpeg, Tesseract or another tool, only the actions that use it fail, and they say what's missing.
+`python-onnxruntime-cpu` is for backgrounds that aren't one colour: the first one fetches the model (IS-Net from
+[rembg](https://github.com/danielgatis/rembg), 179 MB). Send to phone shows up once LocalSend is installed.
 Text is read in the languages you have Tesseract data for.
 
 Without WebKitGTK, a search opens in your browser. The search engine is read from browsers built on Chromium
 (Chrome, Chromium, Brave, Vivaldi, Edge, Helium, Flatpaks too); with others, Firefox included, it's Google.
-Google's page stays light in a dark theme.
+Google's pages are always shown dark.
 
 Tested on niri. On KWin (KDE Plasma) it was only checked that it starts, on two screens at 150 %, not dragging.
 Hyprland and Sway have layer shell too, but weren't tried. GNOME has none, so there it opens as an ordinary
@@ -59,7 +67,7 @@ window, without the edge and pinning.
 ## With Monolith
 
 If you run the [Monolith](https://github.com/apolloKapa/monolith) shell, the patch adds a Files tool and the search to its
-own Quick access menu. It's made for Monolith 8.2.1 and needs Rust 1.94 or newer. Next to the `edge-files` folder:
+own Quick access menu. It's made for Monolith 8.2.1 and needs Rust 1.94 or newer. It runs the background model itself, without onnxruntime. Next to the `edge-files` folder:
 
 ```bash
 git clone --branch v8.2.1 https://github.com/apolloKapa/monolith && cd monolith
