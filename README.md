@@ -16,18 +16,19 @@ For Linux on Wayland.
 - **Organize a folder** into Pictures, Documents and so on, with undo
 
 Drag selected text there instead, and a small browser opens with your default browser's search engine and
-your system's dark or light theme. A dragged link opens as a page; a link to a
-picture (`.png`, `.jpg`, `.webp`...) is saved in Downloads and held like a dropped file. Nothing is kept once it's closed.
-It can be moved by its top.
+your system's dark or light theme. It can be moved by its top, and keeps nothing once it's closed.
+A dragged link opens there as a page. A link to a picture (`.png`, `.jpg`, `.webp`...) is saved in Downloads
+and held like a dropped file instead.
 
-Results are saved beside the original and never over another file. Everything but the search and getting a linked picture runs on your computer.
+Results are saved beside the original and never over another file. Everything but the search and
+getting a linked picture runs on your computer.
 Only Organize moves your files. It refuses your home folder and code projects.
 
 There are two versions.
 
 ## Without Monolith
 
-One Python file, no build. Install what it needs, for example on Arch:
+Python, no build. Install what it needs, for example on Arch:
 
 ```bash
 sudo pacman -S --needed gtk4 gtk4-layer-shell python-gobject python-cairo ffmpeg imagemagick 7zip ghostscript poppler tesseract tesseract-data-eng wl-clipboard webkitgtk-6.0 xdg-utils
@@ -39,8 +40,9 @@ Then:
 git clone https://github.com/qwerxd100/edge-files && cd edge-files && ./install.sh
 ```
 
-It needs GTK 4.12 or newer. This puts it in `~/.local/share/edge-files`, links it in `~/.local/bin` and starts it with your desktop through a systemd user service. If your
-compositor doesn't start `graphical-session.target`, run `edge-files` from its autostart instead.
+It needs GTK 4.12 or newer. This puts it in `~/.local/share/edge-files`, links it in `~/.local/bin` and
+starts it with your desktop through a systemd user service. To update, `git pull` and run it again. If your compositor doesn't
+start `graphical-session.target`, run `edge-files` from its autostart instead.
 `./install.sh remove` takes it away.
 
 Without ffmpeg, Tesseract or another tool, only the actions that use it fail, and they say what's missing.
