@@ -12,7 +12,7 @@ index feb57fe..02b88e7 100644
      let Ok(mut c) = Command::new("wl-copy").args(["-t", kind]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
      let put = c.stdin.take().is_some_and(|mut i| i.write_all(t.as_bytes()).is_ok());
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 0d9fe99..b7a77c1 100644
+index 0d9fe99..c3f6d4c 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
 @@ -172,6 +172,8 @@ mod thrown;
@@ -41,12 +41,17 @@ index 0d9fe99..b7a77c1 100644
          }
      }).expect("convert source");
      // (the launcher's file search done on its thread: the list again, if that's still what's typed (#472))
-@@ -3438,6 +3441,14 @@ fn main() {
+@@ -3438,6 +3441,19 @@ fn main() {
              match to {
                  DropTo::AppImages => { let files = appimages::dropped(&uris); app.add_appimages(files); app.drop_end(n, true); }
                  DropTo::Convert(item) => { app.convert_dropped(&item, &uris); app.drop_end(n, true); }
 +                DropTo::Files => {
-+                    let ok = if let Some(what) = quicksearch::wanted(&uris) {
++                    let ok = if let Some(l) = quickfiles::photos(&uris) {
++                        // (not a picture after all, or gone: its page)
++                        let (out, colours) = app.search_place();
++                        quickfiles::fetch(l, move || if let Some(what) = quicksearch::wanted(&uris) { quicksearch::open(&out, colours, what); });
++                        true
++                    } else if let Some(what) = quicksearch::wanted(&uris) {
 +                        let (out, colours) = app.search_place();
 +                        quicksearch::open(&out, colours, what);
 +                        true
@@ -56,7 +61,7 @@ index 0d9fe99..b7a77c1 100644
                  to => {
                      let done = done_tx.clone();
                      std::thread::spawn(move || { let (ok, bad) = drop_files(to, &uris, copy); drop_problems(&bad); let _ = done.send((n, ok)); });
-@@ -11710,7 +11721,7 @@ impl App {
+@@ -11710,7 +11726,7 @@ impl App {
          layer.commit();
          let mut shown = img.clone();
          for px in shown.data_mut().chunks_exact_mut(4) { px.swap(0, 2); }
@@ -65,7 +70,7 @@ index 0d9fe99..b7a77c1 100644
      }
  
      /// a picture file pinned, its own size, centred on the focused screen
-@@ -12065,7 +12076,7 @@ impl App {
+@@ -12065,7 +12081,7 @@ impl App {
          if pw.pool.is_none() { pw.pool = SlotPool::new((w * h * 4) as usize * 2, &self.shm).ok(); }
          let Some(pool) = &mut pw.pool else { return };
          let Ok((buffer, canvas)) = pool.buffer_exact(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
@@ -74,7 +79,7 @@ index 0d9fe99..b7a77c1 100644
          let s = pw.layer.wl_surface();
          s.set_buffer_scale(pw.scale);
          s.damage_buffer(0, 0, w, h);
-@@ -12088,6 +12099,7 @@ impl App {
+@@ -12088,6 +12104,7 @@ impl App {
              PointerEventKind::Press { button: 0x110, .. } => {
                  match hit {
                      Some(pin::Hit::Close) => { self.pins.remove(i); return; }
@@ -82,7 +87,7 @@ index 0d9fe99..b7a77c1 100644
                      Some(pin::Hit::Copy) => { if let Ok(png) = pw.img.encode_png() { std::thread::spawn(move || { if let Ok(mut c) = std::process::Command::new("wl-copy").args(["--type", "image/png"]).stdin(std::process::Stdio::piped()).spawn() { use std::io::Write; if let Some(si) = c.stdin.as_mut() { let _ = si.write_all(&png); } drop(c.stdin.take()); let _ = c.wait(); } }); } return; }
                      Some(pin::Hit::Edit) => {
                          let f = crate::secure::runtime_dir().join(format!("monolith-pin-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
-@@ -12116,7 +12128,7 @@ impl App {
+@@ -12116,7 +12133,7 @@ impl App {
              PointerEventKind::Axis { vertical, .. } => {
                  let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
                  if d == 0.0 { return; }
@@ -91,7 +96,7 @@ index 0d9fe99..b7a77c1 100644
              }
              _ => return,
          }
-@@ -19128,6 +19140,8 @@ impl App {
+@@ -19128,6 +19145,8 @@ impl App {
                      sk.save_view();
                  }
              }
@@ -100,7 +105,7 @@ index 0d9fe99..b7a77c1 100644
              Pad | Size => {}
          }
          self.draw_quick(qi);
-@@ -19204,6 +19218,7 @@ impl App {
+@@ -19204,6 +19223,7 @@ impl App {
          let k_open = b.open.now();
          if std::env::var_os("MONOLITH_BAR_DEBUG").is_some() { eprintln!("quick draw: out {k_out:.3} open {k_open:.3} in_frame {} size {:?}", self.in_frame, b.size); }
          // gone into the edge: let go of
@@ -108,7 +113,7 @@ index 0d9fe99..b7a77c1 100644
          if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; return; }
          let vertical = b.edge == "left" || b.edge == "right";
          let (sw, sh) = (b.size.0 as f32, b.size.1 as f32);
-@@ -19314,7 +19329,7 @@ impl App {
+@@ -19314,7 +19334,7 @@ impl App {
                  let shift = |cb: (f32, f32, f32, f32), d: f32| if vertical { (cb.0, cb.1 + d, cb.2, cb.3) } else { (cb.0 + d, cb.1, cb.2, cb.3) };
                  let d = quicktools::Data { timer: self.timer, notes: &self.quick_notes, stats: &self.stats };
                  let mut draw_tool = |painter: &mut draw::Painter, pm: &mut tiny_skia::PixmapMut, t: &str, cb: (f32, f32, f32, f32), alpha: f32, hover: Option<&quicktools::Hit>| -> Vec<(f32, f32, f32, f32, quicktools::Hit)> {
@@ -117,7 +122,7 @@ index 0d9fe99..b7a77c1 100644
                          quicktools::paint(painter, pm, sc as f32, t, (cb.0 + 4.0, cb.1 + 4.0, cb.2 - 8.0, cb.3 - 8.0), &self.quick_tools, &d, hover, alpha)
                      } else { quick::paint_placeholder(painter, pm, sc as f32, cb, t, alpha); Vec::new() }
                  };
-@@ -22666,12 +22681,12 @@ use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_dat
+@@ -22666,12 +22686,12 @@ use smithay_client_toolkit::reexports::client::protocol::{wl_data_device, wl_dat
  
  /// where dropped files go (Convert: a Convert widget, by its id; it takes links too)
  #[derive(Clone, Debug, PartialEq)]
@@ -132,7 +137,7 @@ index 0d9fe99..b7a77c1 100644
      want.iter().copied().find(|m| offered.iter().any(|t| t == m))
  }
  
-@@ -22689,7 +22704,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
+@@ -22689,7 +22709,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
          DropTo::Trash if copy => (false, vec!["Only a move goes to the Trash".into()]),
          DropTo::Trash => if deskicons::to_trash(&files) { (true, Vec::new()) } else { (false, vec!["The Trash didn't take them".into()]) },
          DropTo::Into(dir) => { let bad = put_into(&files, &dir, copy); (bad.is_empty(), bad) }
@@ -141,7 +146,7 @@ index 0d9fe99..b7a77c1 100644
      }
  }
  
-@@ -22789,6 +22804,7 @@ impl App {
+@@ -22789,6 +22809,7 @@ impl App {
      /// where files held over a surface would go
      fn drop_target(&self, surface: &wl_surface::WlSurface) -> Option<DropTo> {
          if self.appimg_win.as_ref().is_some_and(|w| w.p.layer.wl_surface() == surface && w.p.closing.is_none()) { return Some(DropTo::AppImages); }
@@ -149,7 +154,7 @@ index 0d9fe99..b7a77c1 100644
          // (the Convert and Download menus)
          if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
          // (a Convert widget: each widget is its own surface)
-@@ -22796,6 +22812,36 @@ impl App {
+@@ -22796,6 +22817,36 @@ impl App {
          self.icon_drop_into(surface).map(|(_, to)| to)
      }
  
@@ -186,7 +191,7 @@ index 0d9fe99..b7a77c1 100644
      /// files or links dropped on a Convert widget: made into the format it has picked
      fn convert_dropped(&mut self, item: &str, text: &str) {
          if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
-@@ -22808,10 +22854,22 @@ impl App {
+@@ -22808,10 +22859,22 @@ impl App {
  }
  
  impl DataDeviceHandler for App {
@@ -210,7 +215,7 @@ index 0d9fe99..b7a77c1 100644
              // (copied, never moved: the originals stay where they are)
              Some(DropTo::Convert(item)) => {
                  let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
-@@ -22843,6 +22901,7 @@ impl DataDeviceHandler for App {
+@@ -22843,6 +22906,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -218,7 +223,7 @@ index 0d9fe99..b7a77c1 100644
      }
      fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, x: f64, y: f64) {
          // (a file or a link held over the bar's Convert or Download: its menu opens, to drop it there.
-@@ -22860,6 +22919,7 @@ impl DataDeviceHandler for App {
+@@ -22860,6 +22924,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -226,7 +231,7 @@ index 0d9fe99..b7a77c1 100644
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let Some(to) = self.drop_target(&offer.surface) else { return };
          let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
-@@ -22920,7 +22980,7 @@ impl DataOfferHandler for App {
+@@ -22920,7 +22985,7 @@ impl DataOfferHandler for App {
      fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, offer: &mut DragOffer, _: DndAction) {
          match self.drop_target(&offer.surface) {
              Some(DropTo::AppImages) => offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy),
@@ -418,10 +423,10 @@ index f35ee9f..8f63852 100644
  /// the curves joining it to the edge (Theme.islandEar): none when square or cut
 diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
 new file mode 100644
-index 0000000..e87a876
+index 0000000..dd2b50d
 --- /dev/null
 +++ b/monolith/native/bar/src/quickfiles.rs
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,786 @@
 +//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
 +//! them; pick what to do and the result is saved beside the original. The work itself is a job of
 +//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
@@ -471,8 +476,8 @@ index 0000000..e87a876
 +#[derive(Clone, Debug, PartialEq)]
 +pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, /* one of the files held, opened */ See(usize), LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), Clear }
 +
-+struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
-+static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
++struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, getting: bool, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
++static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, getting: false, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
 +
 +/// the local files and folders in a drop or on the clipboard
 +fn parse(text: &str) -> Vec<PathBuf> {
@@ -492,7 +497,7 @@ index 0000000..e87a876
 +    st.turn += 1;
 +    let turn = st.turn;
 +    (st.page, st.len, st.from, st.to, st.plan, st.undo) = (Page::Main, 0, 0, 0, Vec::new(), false);
-+    st.files = files.clone();
++    (st.files, st.getting) = (files.clone(), false);
 +    drop(st);
 +    wc::changed();
 +    // (a clip's length, a folder's files: looked up on a thread)
@@ -511,6 +516,53 @@ index 0000000..e87a876
 +        });
 +    }
 +    true
++}
++
++const PHOTOS: [(&str, &str); 8] = [("png", "png"), ("jpg", "jpeg"), ("jpeg", "jpeg"), ("webp", "webp"), ("gif", "gif"), ("avif", "avif"), ("bmp", "bmp"), ("heic", "heic")];
++
++/// links to pictures and nothing else (told by how the address ends): each with a name for its file
++pub fn photos(text: &str) -> Option<Vec<(String, String)>> {
++    let l: Vec<_> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| {
++        let path = l.strip_prefix("https://").or_else(|| l.strip_prefix("http://"))?.split(['?', '#']).next()?;
++        let (stem, ext) = path.split_once('/')?.1.rsplit('/').next()?.rsplit_once('.')?;
++        if l.contains(char::is_whitespace) || !PHOTOS.iter().any(|(e, _)| ext.eq_ignore_ascii_case(e)) { return None; }
++        let stem = crate::pct_decode(stem).replace(|c: char| c == '/' || c.is_control(), "_");
++        let stem = stem.trim_start_matches('.').trim();
++        Some((l.to_string(), if stem.is_empty() { "photo" } else { stem }.to_string()))
++    }).collect::<Option<_>>()?;
++    (1..=20).contains(&l.len()).then_some(l)
++}
++
++/// the pictures at `links` saved in Downloads and held, as if they were dropped. One that can't be had: `failed`
++pub fn fetch(links: Vec<(String, String)>, failed: impl FnOnce() + Send + 'static) {
++    let mut st = wc::lock(&ST);
++    st.turn += 1;
++    let turn = st.turn;
++    (st.page, st.getting) = (Page::Main, true);
++    st.files.clear();
++    drop(st);
++    wc::changed();
++    std::thread::spawn(move || {
++        let dir = wc::downloads();
++        let _ = std::fs::create_dir_all(&dir);
++        let tmp = dir.join(format!(".monolith-photo-{}-{turn}", std::process::id()));
++        let (mut got, all) = (Vec::new(), links.len());
++        for (url, stem) in links {
++            let o = crate::net::curl().args(["-sSL", "--fail", "--globoff", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "60", "--max-filesize", "100M", "-w", "%{content_type}", "-o"]).arg(&tmp).arg("--").arg(url).output();
++            // (what the server says it is, not what the address does: a "png" may come as webp)
++            let kind = o.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase()).unwrap_or_default();
++            let ext = kind.split(';').next().and_then(|k| k.trim().strip_prefix("image/")).and_then(|k| PHOTOS.iter().find(|p| p.1 == k)).map(|p| p.0);
++            match ext.filter(|_| size(&tmp) > 0).and_then(|e| wc::place(&tmp, &dir, &stem, e).ok()) { Some(p) => got.push(p), None => { let _ = std::fs::remove_file(&tmp); break; } }
++        }
++        let mut st = wc::lock(&ST);
++        let wanted = st.turn == turn;
++        if wanted { st.getting = false; }
++        drop(st);
++        if wanted && got.len() == all { take(&got.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n")); return; }
++        // (let go of meanwhile, or not all there: nothing is left behind)
++        for p in got { let _ = std::fs::remove_file(p); }
++        if wanted { wc::changed(); failed(); }
++    });
 +}
 +
 +/// files held over it, not dropped yet (`words`: text, to look up)
@@ -542,7 +594,13 @@ index 0000000..e87a876
 +        }
 +        Hit::Crop => if let Some(f) = st.files.first() { crate::reap::bg(Command::new("monolith").arg("edit-image").arg(f).spawn()); }
 +        Hit::See(i) => if let Some(f) = st.files.get(i) { crate::reap::bg(Command::new("xdg-open").arg(f).spawn()); }
-+        Hit::Paste => { std::thread::spawn(|| { take(&wc::clipboard()); }); }
++        Hit::Paste => { std::thread::spawn(|| {
++            let t = wc::clipboard();
++            match photos(&t) {
++                Some(l) => fetch(l, || crate::reap::bg(Command::new("notify-send").args(["-a", "Monolith", "--", "Couldn't get the picture", "The link may have run out"]).spawn())),
++                None => { take(&t); }
++            }
++        }); }
 +        Hit::Stop(id) => { drop(st); wc::stop(id); return; }
 +        Hit::Open(id) => if let Some(Job { state: Js::Done(p), .. }) = wc::list(LIST).into_iter().find(|j| j.id == id) {
 +            wc::open(if p.is_dir() { &p } else { p.parent().unwrap_or(&p) });
@@ -869,8 +927,8 @@ index 0000000..e87a876
 +        qt::rbox(pm, x, cy, w, ph, 8.0, if st.over { ik.acc_box } else { ik.high }, s);
 +        let fg = if st.over { ik.on_acc_box } else { ik.text };
 +        glyph_f(p, pm, if st.over && st.words { "search" } else { "upload_file" }, x + w / 2.0, cy + 56.0, 40.0, if st.over { fg } else { ik.accent }, s, false);
-+        mid(p, pm, if st.over && st.words { "Let go to search" } else if st.over { "Let go" } else { "Drop files, or text to search" }, x + w / 2.0, cy + 100.0, 14.0, fg, s);
-+        if !st.over { put(p, pm, (x + w / 2.0 - 100.0, cy + 130.0, 200.0, 36.0), "content_paste", "Paste copied files", false, Hit::Paste, hover, &ik, s, hits); }
++        mid(p, pm, if st.over && st.words { "Let go to search or get a photo" } else if st.over { "Let go" } else if st.getting { "Getting the photo…" } else { "Drop files, or text to search" }, x + w / 2.0, cy + 100.0, 14.0, fg, s);
++        if !st.over && !st.getting { put(p, pm, (x + w / 2.0 - 100.0, cy + 130.0, 200.0, 36.0), "content_paste", "Paste copied files", false, Hit::Paste, hover, &ik, s, hits); }
 +        cy += ph + 14.0;
 +    } else {
 +        // what's held
@@ -1067,6 +1125,14 @@ index 0000000..e87a876
 +        let _ = std::fs::remove_dir_all(&d);
 +    }
 +
++    #[test]
++    fn links_to_photos_are_told_from_other_text() {
++        let one = |t: &str| photos(t).map(|l| l[0].1.clone());
++        assert_eq!(one("https://cdn.discordapp.com/attachments/1/2/image.png?ex=6b&is=6b&hm=a1&\n").as_deref(), Some("image"));
++        assert_eq!(one("http://a.b/..%2F..%2Fx%20y.JPG#z").as_deref(), Some("_.._x y"));
++        assert_eq!(photos("# list\r\nhttps://a.b/1.webp\r\nhttps://a.b/2.gif\r\n").map(|l| l.len()), Some(2));
++        for t in ["", "https://a.png", "https://a.b/c?f=x.png", "https://a.b/c.html", "file:///a/b.png", "see https://a.b/c.png", "https://a.b/c.png now.png", "https://a.b/1.png\nwords"] { assert_eq!(photos(t), None, "{t:?}"); }
++    }
 +    #[test]
 +    fn rates_keep_under() {
 +        assert_eq!(rates(10_000_000, 60.0, 0.95).unwrap().2, 720);

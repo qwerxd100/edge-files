@@ -16,10 +16,11 @@ For Linux on Wayland.
 - **Organize a folder** into Pictures, Documents and so on, with undo
 
 Drag selected text there instead, and a small browser opens with your default browser's search engine and
-your system's dark or light theme. A dragged link opens as a page. Nothing is kept once it's closed.
+your system's dark or light theme. A dragged link opens as a page; a link to a
+picture (`.png`, `.jpg`, `.webp`...) is saved in Downloads and held like a dropped file. Nothing is kept once it's closed.
 It can be moved by its top.
 
-Results are saved beside the original and never over another file. Everything but the search runs on your computer.
+Results are saved beside the original and never over another file. Everything but the search and getting a linked picture runs on your computer.
 Only Organize moves your files. It refuses your home folder and code projects.
 
 There are two versions.

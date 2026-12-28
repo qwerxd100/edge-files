@@ -3,9 +3,10 @@
 """edge-files: drag files to the right edge of the screen, a menu comes out: compress, fit under
 Discord's limit, convert, trim, remove a background, pin a picture over your windows...
 Results are saved beside the original, never over a file."""
-import ctypes, itertools, json, os, queue, shutil, signal, subprocess, sys, tempfile, threading
+import ctypes, http.client, itertools, json, os, queue, re, shutil, signal, subprocess, sys, tempfile, threading, urllib.request
 from collections import Counter
 from pathlib import Path
+from urllib.parse import unquote
 
 # (gtk4-layer-shell has to be loaded before GTK loads libwayland)
 try: ctypes.CDLL("libgtk4-layer-shell.so.0")
@@ -64,6 +65,41 @@ def beside(f):
     d = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or Path.home())
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+# ── photos by their links ──
+
+PHOTOS = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg", "webp": "webp", "gif": "gif", "avif": "avif", "bmp": "bmp", "heic": "heic"}
+
+def photos(text):
+    """links to pictures and nothing else (told by how the address ends): each with a name for its file"""
+    out = []
+    for l in (l.strip() for l in text.splitlines()):
+        if not l or l.startswith("#"): continue
+        m = re.fullmatch(r"https?://[^/?#\s]+/(?:[^?#\s]*/)?([^/?#\s]*)\.(\w+)(?:[?#]\S*)?", l)
+        if not m or m[2].lower() not in PHOTOS: return []
+        out.append((l, re.sub(r"[/\x00-\x1f\x7f]", "_", unquote(m[1])).lstrip(".").strip() or "photo"))
+    return out if len(out) <= 20 else []
+
+def fetch(links):
+    """the pictures saved in Downloads; None when one can't be had (nothing is left behind then)"""
+    folder, got = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or Path.home()), []
+    tmp = folder / f".edge-files-photo-{os.getpid()}-{threading.get_ident()}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for url, stem in links:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "edge-files"}), timeout=15) as r, open(tmp, "wb") as f:
+                # (what the server says it is, not what the address does: a "png" may come as webp)
+                e = next((e for e, t in PHOTOS.items() if r.headers.get_content_type() == "image/" + t), None)
+                if not e: raise ValueError("not a picture")
+                while b := r.read(1 << 20):
+                    f.write(b)
+                    if f.tell() > 100 << 20: raise ValueError("too big")
+            if not size(tmp): raise ValueError("empty")
+            got.append(place(tmp, folder, stem, e))
+        return got
+    except (OSError, ValueError, http.client.HTTPException):
+        for f in got: f.unlink(missing_ok=True)
+    finally: tmp.unlink(missing_ok=True)
 
 # ── jobs: one at a time ──
 
@@ -523,7 +559,7 @@ class App(Gtk.Application):
         def over(on):
             if self.files: return
             words = on and d.get_current_drop() and not d.get_current_drop().get_formats().contain_mime_type("text/uri-list")
-            self.hint.set_label("Let go to search" if words else "Let go" if on else HINT)
+            self.hint.set_label("Let go to search or get a photo" if words else "Let go" if on else HINT)
             self.drop.add_css_class("over") if on else self.drop.remove_css_class("over")
         def enter(*_):
             if monitor: self.show(monitor)
@@ -545,6 +581,24 @@ class App(Gtk.Application):
         if files: return self.take(files)
         what = next((u for u in uris if u.startswith(("https://", "http://"))), "") if isinstance(v, Gdk.FileList) else v.strip()
         if not what: return False
+        links = photos("\n".join(uris))
+        if links: self.fetch(links, lambda: self.search(what, monitor)); return True
+        return self.search(what, monitor)
+
+    def fetch(self, links, failed):
+        self.let_go()
+        self.hint.set_label("Getting the photo…")
+        def work(turn=self.turn):
+            got = fetch(links)
+            def done():
+                if turn != self.turn:  # (something else came meanwhile)
+                    for f in got or []: f.unlink(missing_ok=True)
+                elif got: self.take(got)
+                else: self.hint.set_label(HINT); failed()
+            GLib.idle_add(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def search(self, what, monitor):
         p, self.ready = self.browser(monitor), None
         try: p.stdin.write(what[:2000].encode()); p.stdin.close()
         except BrokenPipeError: return False
@@ -587,8 +641,9 @@ class App(Gtk.Application):
         return True
 
     def paste(self):
-        try: s = subprocess.run(["wl-paste", "-n", "-t", "text/uri-list"], capture_output=True, text=True, timeout=3).stdout
+        try: s, t = (subprocess.run(["wl-paste", "-n", "-t", k], capture_output=True, text=True, errors="replace", timeout=3).stdout for k in ("text/uri-list", "text/plain"))
         except (OSError, subprocess.TimeoutExpired): return
+        if links := photos(s or t): return self.fetch(links, lambda: self.hint.set_label("Couldn't get the photo"))
         self.take([Path(p) for u in s.split() if (p := Gio.File.new_for_uri(u).get_path())])
 
     # what can be done

@@ -23,6 +23,25 @@ class Work(unittest.TestCase):
         if j.state != "done": raise e.Failed(j.error)
         return j.out
 
+    def test_photo_links(self):
+        import http.server, threading
+        sh("magick", "-size", "8x8", "xc:red", self.d / "real.webp"); (self.d / "page.png").write_text("<html>")
+        class H(http.server.SimpleHTTPRequestHandler):
+            def __init__(s, *a): super().__init__(*a, directory=str(self.d))
+            def log_message(*a): pass
+            def guess_type(s, p): return "text/html" if "page" in p else "image/webp"
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); self.addCleanup(s.server_close); self.addCleanup(s.shutdown)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        at, down = f"http://127.0.0.1:{s.server_port}/", self.d / "down"
+        real, e.GLib = e.GLib, type("G", (), {"UserDirectory": e.GLib.UserDirectory, "get_user_special_dir": lambda *_: str(down)}); self.addCleanup(setattr, e, "GLib", real)
+        (self.d / "a.png").write_bytes((self.d / "real.webp").read_bytes())
+        l = e.photos(at + "a.png?ex=1&\n")
+        self.assertEqual([p.name for p in e.fetch(l) + e.fetch(l)], ["a.webp", "a (2).webp"])
+        self.assertIsNone(e.fetch(e.photos(at + "a.png\n" + at + "page.png"))); self.assertIsNone(e.fetch(e.photos(at + "gone.png")))
+        self.assertEqual(sorted(p.name for p in down.iterdir()), ["a (2).webp", "a.webp"])
+        self.assertEqual(e.photos("http://a.b/..%2F..%2Fx%20y.JPG#z")[0][1], "_.._x y")
+        for t in "", "https://a.png", "https://a.b/c?f=x.png", "https://a.b/c.html", "file:///a/b.png", "see https://a.b/c.png", "https://a.b/1.png\nwords": self.assertEqual(e.photos(t), [], t)
+
     def test_organize_and_back(self):
         d = self.d; (d / "Pictures").mkdir()
         for n, t in {"a.png": "a", "b.PDF": "b", "c.xyz": "c", "same.png": "mine", "Pictures/same.png": "theirs", ".hid": "h", "d.part": "d"}.items(): (d / n).write_text(t)
