@@ -30,7 +30,7 @@ Results are saved beside the original and never over another file. Everything bu
 and getting a linked file runs on your computer. **Find it online sends the picture to Google**, only when you press it.
 Only Organize moves your files. It refuses your home folder and code projects.
 
-There are two versions. The standalone one is the one to pick, also if you run Monolith: updates of the shell don't touch it.
+There are two versions: one of its own, and one inside [Monolith](https://github.com/apolloKapa/monolith)'s menu. Pick one, they share the same edge.
 
 ## Standalone
 
@@ -66,22 +66,23 @@ window, without the edge and pinning.
 
 ## Built into Monolith
 
-If you run the [Monolith](https://github.com/apolloKapa/monolith) shell, the patch adds a Files tool and the search to its
-own Quick access menu. It's made for Monolith 8.2.6 and needs Rust 1.94 or newer. It runs the background model itself, without onnxruntime. Next to the `edge-files` folder:
+If you run the [Monolith](https://github.com/apolloKapa/monolith) shell, Files and the search can sit in its own Quick
+access menu, first in the row of tools. It needs git and Rust 1.94 or newer. It runs the background model itself, without onnxruntime.
 
 ```bash
-git clone --branch v8.2.6 https://github.com/apolloKapa/monolith && cd monolith
-git apply ../edge-files/monolith/files-tool.patch
-cd monolith/native/bar && cargo build --release
-cp ~/.local/bin/monolith-bar ~/.local/bin/monolith-bar.before-files
-install -m755 target/release/monolith-bar ~/.local/bin/monolith-bar.new && mv ~/.local/bin/monolith-bar.new ~/.local/bin/monolith-bar
-monolith restart
+git clone https://github.com/qwerxd100/edge-files && cd edge-files && ./monolith/keep.sh install
 ```
 
-It also makes the wheel zoom Monolith's pinned pictures (see-through moved to a button). A Monolith update
-replaces the program, so the patch has to be applied and built again after each one; the standalone version doesn't have that problem. This isn't part of Monolith or endorsed by it.
+It builds your version of Monolith with the patch (a few minutes, a notification says when) and starts Monolith again.
+A Monolith update replaces the program and Files with it: this notices, builds the new version and puts Files back.
+Meanwhile, or if the patch doesn't fit a new version, the standalone menu takes over if you've installed it.
+The patch is made for 8.2.6. `./monolith/keep.sh remove` puts Monolith's own program back.
+For a newer edge-files: `git pull`, then `remove` and `install` again.
 
-Don't run both versions at once: they share the same edge.
+While a game runs, Monolith keeps its Quick access menu away. To have it then too, though not over full-screen apps:
+`monolith set quick.offInGameMode false`.
+
+It also makes the wheel zoom Monolith's pinned pictures (see-through moved to a button). This isn't part of Monolith or endorsed by it.
 
 ## niri
 

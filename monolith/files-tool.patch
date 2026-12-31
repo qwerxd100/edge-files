@@ -84,7 +84,7 @@ index 0000000..eb36a77
 +    (v.len() == SIDE * SIDE && hi > lo).then(|| v.iter().map(|x| ((x - lo) / (hi - lo) * 255.0) as u8).collect())
 +}
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 7d89b1c..51de5b6 100644
+index 7d89b1c..77f012c 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
 @@ -189,6 +189,9 @@ mod thrown;
@@ -239,15 +239,27 @@ index 7d89b1c..51de5b6 100644
                  if let Some(th) = th { self.quick_tool_press(qi, th); }
                  if text { self.quick_pen(qi, x, y, true); }
              }
-@@ -19456,6 +19523,8 @@ impl App {
+@@ -19455,15 +19522,17 @@ impl App {
+     }
  
      /// the pointer gone from it: put away after its moment (unless pinned or back on it)
-     fn quick_hide_later(&mut self, qi: usize) {
+-    fn quick_hide_later(&mut self, qi: usize) {
++    fn quick_hide_later(&mut self, qi: usize) { self.quick_hide_in(qi, self.quick_spec.hide_delay); }
++    fn quick_hide_in(&mut self, qi: usize, delay: u64) {
 +        // (a drag ends with the surface it began on: it stays till the file is let go of)
 +        if DRAGGED_OUT.with(|d| d.borrow().is_some()) { return; }
          let Some(b) = self.quick.get_mut(qi).and_then(|q| q.bar.as_mut()) else { return };
          if b.pinned { return; }
          b.turn += 1;
+         let turn = b.turn;
+-        let delay = self.quick_spec.hide_delay;
+         let _ = self.handle.insert_source(Timer::from_duration(Duration::from_millis(delay)), move |_, _, app: &mut App| {
+             let go = app.quick.get(qi).and_then(|q| q.bar.as_ref()).is_some_and(|b| b.turn == turn && !b.on_it && !b.pinned && b.drag.is_none() && b.draw_drag.is_none() && !(b.expanded && app.quick_tools.typing));
+-            if go && app.quick.get(qi).is_some_and(|q| q.resting.is_none()) { app.quick_hide(qi); }
++            if go && app.quick.get(qi).is_some_and(|q| q.resting.is_none()) { app.quick_hide(qi); } else { quickfiles::settle(); }
+             TimeoutAction::Drop
+         });
+     }
 @@ -19674,6 +19743,18 @@ impl App {
                      sk.save_view();
                  }
@@ -331,21 +343,23 @@ index 7d89b1c..51de5b6 100644
          // (the Convert and Download menus)
          if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
          // (a Convert widget: each widget is its own surface)
-@@ -23430,6 +23514,36 @@ impl App {
+@@ -23430,6 +23514,41 @@ impl App {
          self.icon_drop_into(surface).map(|(_, to)| to)
      }
  
 +    /// files dragged onto Quick access's edge bring it out, its Files tool open; onto the bar
 +    /// itself, they keep it there (the pointer says nothing while something is dragged)
-+    fn quick_drag(&mut self, surface: &wl_surface::WlSurface, x: f64, y: f64) {
++    fn quick_drag(&mut self, surface: &wl_surface::WlSurface, x: f64, y: f64, words: bool) {
 +        let Some(tool) = self.quick_spec.tools.iter().position(|t| t == "files") else { return };
 +        let strip = self.quick.iter().enumerate().find_map(|(i, q)| q.strips.iter().find(|(_, l)| l.wl_surface() == surface).map(|(k, _)| (i, k.split('|').next().unwrap_or("").to_string())));
 +        let qi = if let Some((qi, edge)) = strip {
++            quickfiles::hover(true, words);
 +            let along = if edge == "left" || edge == "right" { y + self.quick_rooms().0 as f64 } else { x };
 +            self.quick[qi].resting = Some((edge.clone(), along));
 +            self.quick_show(qi, &edge, along as f32, true, true);
 +            qi
 +        } else if let Some(qi) = self.quick.iter().position(|q| q.bar.as_ref().is_some_and(|b| b.layer.wl_surface() == surface)) {
++            quickfiles::hover(true, words);
 +            if let Some(b) = &mut self.quick[qi].bar { b.on_it = true; }
 +            qi
 +        } else { return };
@@ -358,17 +372,20 @@ index 7d89b1c..51de5b6 100644
 +        (self.quick.iter().find(|q| q.bar.is_some()).map(|q| q.name.clone()).unwrap_or_default(), [ik.container, ik.control, ik.text, ik.accent])
 +    }
 +    fn quick_drag_gone(&mut self) {
-+        quickfiles::hover(false, false);
++        // (dragged out of it: it stays. Anything else goes at once, but for the step from its strip onto it)
++        let away = DRAGGED_OUT.with(|d| d.borrow().is_none()) && quickfiles::taken_away();
++        if !away { quickfiles::hover(false, false); }
++        let delay = if away { 100 } else { self.quick_spec.hide_delay };
 +        for qi in 0..self.quick.len() {
 +            self.quick[qi].resting = None;
-+            if let Some(b) = &mut self.quick[qi].bar { b.on_it = false; self.quick_hide_later(qi); }
++            if let Some(b) = &mut self.quick[qi].bar { b.on_it = false; if b.pinned { quickfiles::settle(); } self.quick_hide_in(qi, delay); }
 +        }
 +    }
 +
      /// files or links dropped on a Convert widget: made into the format it has picked
      fn convert_dropped(&mut self, item: &str, text: &str) {
          if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
-@@ -23442,10 +23556,23 @@ impl App {
+@@ -23442,10 +23561,22 @@ impl App {
  }
  
  impl DataDeviceHandler for App {
@@ -376,15 +393,14 @@ index 7d89b1c..51de5b6 100644
 +    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, dev: &wl_data_device::WlDataDevice, x: f64, y: f64, surface: &wl_surface::WlSurface) {
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let to = self.drop_target(surface).filter(|t| offer.with_mime_types(|m| drop_mime(t, m)).is_some());
-+        if offer.with_mime_types(|m| drop_mime(&DropTo::Files, m)).is_some() && DRAGGED_OUT.with(|d| d.borrow().is_none()) { self.quick_drag(surface, x, y); }
++        let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Files, m));
++        // (a link dragged from a page comes as a list too, with the page's own kinds beside it)
++        let words = mime != Some("text/uri-list") || offer.with_mime_types(|m| m.iter().any(|m| m == "text/html" || m == "text/x-moz-url"));
++        if mime.is_some() && DRAGGED_OUT.with(|d| d.borrow().is_none()) { self.quick_drag(surface, x, y, words); }
          match &to {
 +            Some(DropTo::Files) => {
-+                let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Files, m));
 +                offer.accept_mime_type(offer.serial, mime.map(String::from));
 +                offer.set_actions(DndAction::Copy, DndAction::Copy);
-+                // (a link dragged from a page comes as a list too, with the page's own kinds beside it)
-+                let words = mime != Some("text/uri-list") || offer.with_mime_types(|m| m.iter().any(|m| m == "text/html" || m == "text/x-moz-url"));
-+                quickfiles::hover(true, words);
 +                if words {
 +                    let (out, colours) = self.search_place();
 +                    quicksearch::ready(&out, colours);
@@ -393,7 +409,7 @@ index 7d89b1c..51de5b6 100644
              // (copied, never moved: the originals stay where they are)
              Some(DropTo::Convert(item)) => {
                  let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
-@@ -23477,11 +23604,16 @@ impl DataDeviceHandler for App {
+@@ -23477,11 +23608,16 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -410,7 +426,7 @@ index 7d89b1c..51de5b6 100644
          let up = island::Spec::of(&prefs::load()).side != 0;
          let Some((t, out)) = self.bars.iter().find(|b| b.layer.wl_surface() == &offer.surface).and_then(|b| {
              let at = if up { y } else { x };
-@@ -23494,6 +23626,7 @@ impl DataDeviceHandler for App {
+@@ -23494,6 +23630,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -418,7 +434,7 @@ index 7d89b1c..51de5b6 100644
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let Some(to) = self.drop_target(&offer.surface) else { return };
          let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
-@@ -23550,11 +23683,32 @@ impl App {
+@@ -23550,11 +23687,32 @@ impl App {
      }
  }
  
@@ -635,10 +651,10 @@ index f35ee9f..8f63852 100644
  /// the curves joining it to the edge (Theme.islandEar): none when square or cut
 diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
 new file mode 100644
-index 0000000..b3929a5
+index 0000000..de03267
 --- /dev/null
 +++ b/monolith/native/bar/src/quickfiles.rs
-@@ -0,0 +1,1077 @@
+@@ -0,0 +1,1096 @@
 +//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
 +//! them; pick what to do and the result is saved beside the original. The work itself is a job of
 +//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
@@ -691,8 +707,8 @@ index 0000000..b3929a5
 +#[derive(Clone, Debug, PartialEq)]
 +pub enum Hit { Do(Op), Go(Page), /* (main.rs: the picture over the windows, pin.rs) */ Pin, Crop, /* one of the files held, opened */ See(usize), /* what's held, to be dragged out */ Held, /* where text is let go of */ Zone(Zone), /* (main.rs: the mini browser) */ Lens, /* what the picture's QR code says */ Qr, Phone, LetGo, Paste, Format(&'static str), From(i32), To(i32), Stop(u64), Open(u64), /* a result, to be pasted */ Copy(u64), Clear }
 +
-+struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, zone: Zone, qr: Option<String>, /* a small picture of the one file held */ thumb: Option<Pixmap>, getting: bool, /* bytes of it here */ got: u64, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
-+static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, zone: Zone::Search, qr: None, thumb: None, getting: false, got: 0, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
++struct State { files: Vec<PathBuf>, page: Page, over: bool, words: bool, /* taken away again: it still shows what it did, on its way out */ left: bool, zone: Zone, qr: Option<String>, /* a small picture of the one file held */ thumb: Option<Pixmap>, getting: bool, /* bytes of it here */ got: u64, len: u32, from: u32, to: u32, plan: Vec<(&'static str, usize)>, undo: bool, turn: u64 }
++static ST: Mutex<State> = Mutex::new(State { files: Vec::new(), page: Page::Main, over: false, words: false, left: false, zone: Zone::Search, qr: None, thumb: None, getting: false, got: 0, len: 0, from: 0, to: 0, plan: Vec::new(), undo: false, turn: 0 });
 +
 +/// the local files and folders in a drop or on the clipboard
 +fn parse(text: &str) -> Vec<PathBuf> {
@@ -895,8 +911,15 @@ index 0000000..b3929a5
 +pub fn hover(on: bool, words: bool) {
 +    let mut st = wc::lock(&ST);
 +    if on { st.zone = Zone::Search; }
++    st.left = false;
 +    if (st.over, st.words) != (on, words) { (st.over, st.words) = (on, words); drop(st); wc::changed(); }
 +}
++
++/// what was held over it taken away, not dropped: was anything? (what it shows stays till it's
++/// away: the page for files isn't seen in between)
++pub fn taken_away() -> bool { let mut st = wc::lock(&ST); st.left = st.over; st.left }
++/// it stayed after all, or comes out again: as it is without anything over it
++pub fn settle() { let left = wc::lock(&ST).left; if left { hover(false, false); } }
 +
 +/// text is held over this button (none of the zones: it's searched for)
 +pub fn over(h: Option<&H>) {
@@ -1289,7 +1312,7 @@ index 0000000..b3929a5
 +thread_local! { static MO: std::cell::RefCell<Moves> = std::cell::RefCell::new(Moves { m: Motion::default(), scene: 0, shows: (0, None, 0, false, false), since: std::time::Instant::now() }); }
 +fn mo<R>(f: impl FnOnce(&mut Moves) -> R) -> R { MO.with(|m| f(&mut m.borrow_mut())) }
 +/// the bar comes out: all on it comes in again
-+pub fn anew() { mo(|m| { m.scene += 1; m.m.clear(); }); }
++pub fn anew() { settle(); mo(|m| { m.scene += 1; m.m.clear(); }); }
 +/// the `i`th of `kind` coming in, each a moment after the one before: 0 to 1
 +fn come(kind: &str, i: usize) -> f32 { mo(|m| { let id = draw::mid(kind, m.scene * 1000 + i); m.m.arrive(id, 0.0, 1.0, i as f32 * 20.0, 260.0, draw::OUT_CUBIC) }) }
 +/// how lit what `hit` stands for is: 0 to 1
@@ -1574,6 +1597,18 @@ index 0000000..b3929a5
 +    const FF: [&str; 6] = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi"];
 +
 +    /// organized and put back; a name taken stays, nothing is written over, projects are left alone
++    #[test]
++    fn taken_away_keeps_what_it_shows() {
++        let is = || { let st = wc::lock(&ST); (st.over, st.words) };
++        hover(true, true);
++        assert!(taken_away());
++        assert_eq!(is(), (true, true), "still the page for text while it goes");
++        hover(true, true); settle();
++        assert_eq!(is(), (true, true), "back over it: not gone");
++        taken_away(); settle();
++        assert_eq!(is(), (false, false));
++        assert!(!taken_away(), "nothing was over it");
++    }
 +    #[test]
 +    fn organize_and_back() {
 +        let d = scratch("org");
