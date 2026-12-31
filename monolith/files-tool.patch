@@ -84,7 +84,7 @@ index 0000000..eb36a77
 +    (v.len() == SIDE * SIDE && hi > lo).then(|| v.iter().map(|x| ((x - lo) / (hi - lo) * 255.0) as u8).collect())
 +}
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 7d89b1c..77f012c 100644
+index 7d89b1c..089b2ef 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
 @@ -189,6 +189,9 @@ mod thrown;
@@ -122,7 +122,12 @@ index 7d89b1c..77f012c 100644
          }
      }).expect("convert source");
      // (the launcher's file search done on its thread: the list again, if that's still what's typed (#472))
-@@ -3566,6 +3571,29 @@ fn main() {
+@@ -3562,10 +3567,36 @@ fn main() {
+         let (done_tx, done_rx) = calloop::channel::channel::<(u64, bool)>();
+         let _ = ev.handle().insert_source(done_rx, |e, _, app: &mut App| if let calloop::channel::Event::Msg((n, ok)) = e { app.drop_end(n, ok); });
+         let _ = ev.handle().insert_source(rx, move |e, _, app: &mut App| if let calloop::channel::Event::Msg((to, uris, copy, n)) = e {
+-            let Some(uris) = uris else { app.drop_end(n, false); return };
++            let Some(uris) = uris else { quickfiles::settle(); app.drop_end(n, false); return };
              match to {
                  DropTo::AppImages => { let files = appimages::dropped(&uris); app.add_appimages(files); app.drop_end(n, true); }
                  DropTo::Convert(item) => { app.convert_dropped(&item, &uris); app.drop_end(n, true); }
@@ -130,6 +135,9 @@ index 7d89b1c..77f012c 100644
 +                    // (that character says how it's looked up: never the other app's to say)
 +                    let uris = uris.replace('\x1f', " ");
 +                    let (zone, text) = (quickfiles::zone(), quicksearch::wanted(&uris).map(String::from));
++                    // (text goes to a window of its own: the menu is out of its way. Files, and those of a link, stay on it)
++                    let own = text.is_some() && (matches!(zone, quickfiles::Zone::Translate | quickfiles::Zone::Qr) || quickfiles::linked(&uris).is_none());
++                    if !(own && app.quick_away()) { quickfiles::settle(); }
 +                    let ok = if let (quickfiles::Zone::Translate, Some(t)) = (zone, &text) {
 +                        let (out, colours) = app.search_place();
 +                        quicksearch::open(&out, colours, &quicksearch::translate(t));
@@ -152,7 +160,7 @@ index 7d89b1c..77f012c 100644
                  to => {
                      let done = done_tx.clone();
                      std::thread::spawn(move || { let (ok, bad) = drop_files(to, &uris, copy); drop_problems(&bad); let _ = done.send((n, ok)); });
-@@ -11962,7 +11990,7 @@ impl App {
+@@ -11962,7 +11993,7 @@ impl App {
          layer.commit();
          let mut shown = img.clone();
          for px in shown.data_mut().chunks_exact_mut(4) { px.swap(0, 2); }
@@ -161,7 +169,7 @@ index 7d89b1c..77f012c 100644
      }
  
      /// a picture file pinned, its own size, centred on the focused screen
-@@ -12317,7 +12345,7 @@ impl App {
+@@ -12317,7 +12348,7 @@ impl App {
          if pw.pool.is_none() { pw.pool = SlotPool::new((w * h * 4) as usize * 2, &self.shm).ok(); }
          let Some(pool) = &mut pw.pool else { return };
          let Ok((buffer, canvas)) = pool.buffer_exact(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
@@ -170,7 +178,7 @@ index 7d89b1c..77f012c 100644
          let s = pw.layer.wl_surface();
          s.set_buffer_scale(pw.scale);
          s.damage_buffer(0, 0, w, h);
-@@ -12340,6 +12368,7 @@ impl App {
+@@ -12340,6 +12371,7 @@ impl App {
              PointerEventKind::Press { button: 0x110, .. } => {
                  match hit {
                      Some(pin::Hit::Close) => { self.pins.remove(i); return; }
@@ -178,7 +186,7 @@ index 7d89b1c..77f012c 100644
                      Some(pin::Hit::Copy) => { if let Ok(png) = pw.img.encode_png() { std::thread::spawn(move || { if let Ok(mut c) = std::process::Command::new("wl-copy").args(["--type", "image/png"]).stdin(std::process::Stdio::piped()).spawn() { use std::io::Write; if let Some(si) = c.stdin.as_mut() { let _ = si.write_all(&png); } drop(c.stdin.take()); let _ = c.wait(); } }); } return; }
                      Some(pin::Hit::Edit) => {
                          let f = crate::secure::runtime_dir().join(format!("monolith-pin-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
-@@ -12368,7 +12397,7 @@ impl App {
+@@ -12368,7 +12400,7 @@ impl App {
              PointerEventKind::Axis { vertical, .. } => {
                  let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
                  if d == 0.0 { return; }
@@ -187,7 +195,7 @@ index 7d89b1c..77f012c 100644
              }
              _ => return,
          }
-@@ -19253,6 +19282,40 @@ impl App {
+@@ -19253,6 +19285,40 @@ impl App {
          let hit = self.quick[qi].bar.as_ref().and_then(|b| b.hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| h.4));
          let Some(b) = self.quick[qi].bar.as_mut() else { return true };
          let vertical = b.edge == "left" || b.edge == "right";
@@ -228,7 +236,7 @@ index 7d89b1c..77f012c 100644
          let outward = |b: &QuickBar, from: f64, now: f64| -> f32 { let d = (now - from) as f32; match b.edge.as_str() { "left" | "top" => d, _ => -d } };
          match kind {
              PointerEventKind::Enter { .. } => { b.on_it = true; }
-@@ -19333,6 +19396,10 @@ impl App {
+@@ -19333,6 +19399,10 @@ impl App {
              PointerEventKind::Press { button: 0x110, .. } if b.tool_hits.iter().any(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3) => {
                  let th = b.tool_hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| h.4.clone());
                  let text = matches!(th, Some(quicktools::Hit::NoteText | quicktools::Hit::NoteTitle));
@@ -239,7 +247,7 @@ index 7d89b1c..77f012c 100644
                  if let Some(th) = th { self.quick_tool_press(qi, th); }
                  if text { self.quick_pen(qi, x, y, true); }
              }
-@@ -19455,15 +19522,17 @@ impl App {
+@@ -19455,15 +19525,17 @@ impl App {
      }
  
      /// the pointer gone from it: put away after its moment (unless pinned or back on it)
@@ -260,7 +268,24 @@ index 7d89b1c..77f012c 100644
              TimeoutAction::Drop
          });
      }
-@@ -19674,6 +19743,18 @@ impl App {
+@@ -19479,6 +19551,16 @@ impl App {
+         sounds::play("close");
+         self.draw_quick(qi);
+     }
++    /// out of the way at once, unless pinned: did it go?
++    fn quick_away(&mut self) -> bool {
++        let out: Vec<usize> = (0..self.quick.len()).filter(|&qi| self.quick[qi].bar.as_ref().is_some_and(|b| !b.pinned)).collect();
++        for &qi in &out {
++            self.quick[qi].resting = None;
++            if let Some(b) = &mut self.quick[qi].bar { b.turn += 1; b.on_it = false; }
++            self.quick_hide(qi);
++        }
++        !out.is_empty()
++    }
+     /// Escape, or dragged in: an open one folds, a folded one goes
+     fn quick_fold(&mut self, qi: usize) {
+         let Some(b) = self.quick.get_mut(qi).and_then(|q| q.bar.as_mut()) else { return };
+@@ -19674,6 +19756,18 @@ impl App {
                      sk.save_view();
                  }
              }
@@ -279,7 +304,7 @@ index 7d89b1c..77f012c 100644
              Pad | Size => {}
          }
          self.draw_quick(qi);
-@@ -19750,6 +19831,7 @@ impl App {
+@@ -19750,6 +19844,7 @@ impl App {
          let k_open = b.open.now();
          if std::env::var_os("MONOLITH_BAR_DEBUG").is_some() { eprintln!("quick draw: out {k_out:.3} open {k_open:.3} in_frame {} size {:?}", self.in_frame, b.size); }
          // gone into the edge: let go of
@@ -287,7 +312,7 @@ index 7d89b1c..77f012c 100644
          if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; stir::drop_pages(); return; }
          // (folded or only just coming out: what it shows next is there, it doesn't move there)
          if k_open < 0.01 { stir::forget(); stir::drop_pages(); }
-@@ -19864,7 +19946,7 @@ impl App {
+@@ -19864,7 +19959,7 @@ impl App {
                  let shift = |cb: (f32, f32, f32, f32), d: f32| if vertical { (cb.0, cb.1 + d, cb.2, cb.3) } else { (cb.0 + d, cb.1, cb.2, cb.3) };
                  let d = quicktools::Data { timer: self.timer, notes: &self.quick_notes, stats: &self.stats };
                  let mut draw_tool = |painter: &mut draw::Painter, pm: &mut tiny_skia::PixmapMut, t: &str, cb: (f32, f32, f32, f32), alpha: f32, hover: Option<&quicktools::Hit>| -> Vec<(f32, f32, f32, f32, quicktools::Hit)> {
@@ -296,7 +321,7 @@ index 7d89b1c..77f012c 100644
                          quicktools::paint(painter, pm, sc as f32, t, (cb.0 + 4.0, cb.1 + 4.0, cb.2 - 8.0, cb.3 - 8.0), &self.quick_tools, &d, hover, alpha)
                      } else { quick::paint_placeholder(painter, pm, sc as f32, cb, t, alpha); Vec::new() }
                  };
-@@ -19976,7 +20058,8 @@ impl App {
+@@ -19976,7 +20071,8 @@ impl App {
              }
          }
          // (the stopwatch running and showing: its hundredths move every frame)
@@ -306,7 +331,7 @@ index 7d89b1c..77f012c 100644
          let (stirs, due) = if b.expanded { stir::wants() } else { (false, None) };
          let moving = stirs || b.shown.moving() || b.open.moving() || b.drag.is_some() || b.sel.moving() || b.leaving.is_some() || b.cw.moving() || b.ch.moving() || ticking;
          // (the pad held: it's drawn as the pointer moves, not on a clock)
-@@ -23296,16 +23379,16 @@ fn sleep_watch(tx: channel::Sender<()>, locked: std::sync::mpsc::Receiver<()>) {
+@@ -23296,16 +23392,16 @@ fn sleep_watch(tx: channel::Sender<()>, locked: std::sync::mpsc::Receiver<()>) {
  // ── drag and drop: files from an app (text/uri-list) on the AppImages window, on a desktop
  // icon that takes them (the Trash, Home, a folder), or files and links on a Convert widget ──
  use smithay_client_toolkit::data_device_manager::{data_device::DataDeviceHandler, data_offer::{DataOfferHandler, DragOffer}};
@@ -326,7 +351,7 @@ index 7d89b1c..77f012c 100644
      want.iter().copied().find(|m| offered.iter().any(|t| t == m))
  }
  
-@@ -23323,7 +23406,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
+@@ -23323,7 +23419,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
          DropTo::Trash if copy => (false, vec!["Only a move goes to the Trash".into()]),
          DropTo::Trash => if deskicons::to_trash(&files) { (true, Vec::new()) } else { (false, vec!["The Trash didn't take them".into()]) },
          DropTo::Into(dir) => { let bad = put_into(&files, &dir, copy); (bad.is_empty(), bad) }
@@ -335,7 +360,7 @@ index 7d89b1c..77f012c 100644
      }
  }
  
-@@ -23423,6 +23506,7 @@ impl App {
+@@ -23423,6 +23519,7 @@ impl App {
      /// where files held over a surface would go
      fn drop_target(&self, surface: &wl_surface::WlSurface) -> Option<DropTo> {
          if self.appimg_win.as_ref().is_some_and(|w| w.p.layer.wl_surface() == surface && w.p.closing.is_none()) { return Some(DropTo::AppImages); }
@@ -343,7 +368,7 @@ index 7d89b1c..77f012c 100644
          // (the Convert and Download menus)
          if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
          // (a Convert widget: each widget is its own surface)
-@@ -23430,6 +23514,41 @@ impl App {
+@@ -23430,6 +23527,41 @@ impl App {
          self.icon_drop_into(surface).map(|(_, to)| to)
      }
  
@@ -385,7 +410,7 @@ index 7d89b1c..77f012c 100644
      /// files or links dropped on a Convert widget: made into the format it has picked
      fn convert_dropped(&mut self, item: &str, text: &str) {
          if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
-@@ -23442,10 +23561,22 @@ impl App {
+@@ -23442,10 +23574,22 @@ impl App {
  }
  
  impl DataDeviceHandler for App {
@@ -409,7 +434,7 @@ index 7d89b1c..77f012c 100644
              // (copied, never moved: the originals stay where they are)
              Some(DropTo::Convert(item)) => {
                  let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
-@@ -23477,11 +23608,16 @@ impl DataDeviceHandler for App {
+@@ -23477,11 +23621,16 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -426,15 +451,27 @@ index 7d89b1c..77f012c 100644
          let up = island::Spec::of(&prefs::load()).side != 0;
          let Some((t, out)) = self.bars.iter().find(|b| b.layer.wl_surface() == &offer.surface).and_then(|b| {
              let at = if up { y } else { x };
-@@ -23494,6 +23630,7 @@ impl DataDeviceHandler for App {
+@@ -23494,8 +23643,9 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
          self.icon_drop_hover(None);
          wconvert::hover(None);
-+        quickfiles::hover(false, false);
-         let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
-         let Some(to) = self.drop_target(&offer.surface) else { return };
+-        let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
+-        let Some(to) = self.drop_target(&offer.surface) else { return };
++        let offer = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer());
++        let Some((offer, to)) = offer.and_then(|o| self.drop_target(&o.surface).map(|to| (o, to))) else { quickfiles::hover(false, false); return };
++        if matches!(to, DropTo::Files) { quickfiles::let_go(); } else { quickfiles::hover(false, false); }
          let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
-@@ -23550,11 +23687,32 @@ impl App {
+         // (copied or moved, as agreed: a folder takes both, and does what was picked)
+         let copy = offer.selected_action != DndAction::Move;
+@@ -23523,6 +23673,7 @@ impl DataDeviceHandler for App {
+             DROPS_WAITING.with(|d| d.borrow_mut().push((n, offer)));
+         } else {
+             // (it couldn't be read: not told it's done, so the other app knows it didn't go)
++            quickfiles::settle();
+             offer.destroy();
+         }
+         self.draw_appimages();
+@@ -23550,11 +23701,32 @@ impl App {
      }
  }
  
@@ -651,10 +688,10 @@ index f35ee9f..8f63852 100644
  /// the curves joining it to the edge (Theme.islandEar): none when square or cut
 diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
 new file mode 100644
-index 0000000..de03267
+index 0000000..8236800
 --- /dev/null
 +++ b/monolith/native/bar/src/quickfiles.rs
-@@ -0,0 +1,1096 @@
+@@ -0,0 +1,1102 @@
 +//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
 +//! them; pick what to do and the result is saved beside the original. The work itself is a job of
 +//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
@@ -918,6 +955,8 @@ index 0000000..de03267
 +/// what was held over it taken away, not dropped: was anything? (what it shows stays till it's
 +/// away: the page for files isn't seen in between)
 +pub fn taken_away() -> bool { let mut st = wc::lock(&ST); st.left = st.over; st.left }
++/// let go of over it: text's page stays till it's known where the text goes
++pub fn let_go() { let mut st = wc::lock(&ST); if st.over && st.words { st.left = true; } else { drop(st); hover(false, false); } }
 +/// it stayed after all, or comes out again: as it is without anything over it
 +pub fn settle() { let left = wc::lock(&ST).left; if left { hover(false, false); } }
 +
@@ -1608,6 +1647,10 @@ index 0000000..de03267
 +        taken_away(); settle();
 +        assert_eq!(is(), (false, false));
 +        assert!(!taken_away(), "nothing was over it");
++        hover(true, true); let_go();
++        assert_eq!(is(), (true, true), "text let go of: its page till it's away");
++        settle(); hover(true, false); let_go();
++        assert_eq!(is(), (false, false), "files: theirs at once");
 +    }
 +    #[test]
 +    fn organize_and_back() {
