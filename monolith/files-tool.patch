@@ -84,10 +84,10 @@ index 0000000..eb36a77
 +    (v.len() == SIDE * SIDE && hi > lo).then(|| v.iter().map(|x| ((x - lo) / (hi - lo) * 255.0) as u8).collect())
 +}
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 0d9fe99..dbca555 100644
+index 7d89b1c..51de5b6 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
-@@ -172,6 +172,9 @@ mod thrown;
+@@ -189,6 +189,9 @@ mod thrown;
  mod reader;
  mod translate;
  mod quick;
@@ -97,7 +97,7 @@ index 0d9fe99..dbca555 100644
  mod quicktools;
  mod board;
  mod boardwin;
-@@ -1077,7 +1080,7 @@ struct WsAnim { name: String, layer: LayerSurface, pool: Option<SlotPool>, size:
+@@ -1112,7 +1115,7 @@ struct WsAnim { name: String, layer: LayerSurface, pool: Option<SlotPool>, size:
  struct PinWin { img: tiny_skia::Pixmap,
      /// the picture as it's shown (the buffers' order: blue first; `img` is as its file has it)
      shown: tiny_skia::Pixmap,
@@ -106,7 +106,7 @@ index 0d9fe99..dbca555 100644
      /// held: how far the pointer has gone since (its own movements), whether it has moved yet; the
      /// last click (double-click)
      grab: Option<(f64, f64, bool)>, last_at: Option<(f64, f64)>, last: Option<Instant>,
-@@ -2315,6 +2318,7 @@ fn main() {
+@@ -2403,6 +2406,7 @@ fn main() {
      if args.get(1).map(String::as_str) == Some("rows") { prefs::dump_rows(); return; }
      // (a profile tried on in a scratch folder to draw its picture: started by the shell itself)
      if args.get(1).map(String::as_str) == Some("look") { std::process::exit(profshot::main(args.get(2))); }
@@ -114,7 +114,7 @@ index 0d9fe99..dbca555 100644
      if args.get(1).map(String::as_str) == Some("read") { std::process::exit(reader::main(&args[2..])); }
      if args.get(1).map(String::as_str) == Some("livewall") { std::process::exit(livegpu::main(&args[2..])); }
      if args.get(1).map(String::as_str) == Some("clipplay") { std::process::exit(clipplay::main(&args[2..])); }
-@@ -2753,6 +2757,7 @@ fn main() {
+@@ -2853,6 +2857,7 @@ fn main() {
              for i in 0..app.widgets.len() { if matches!(app.widgets[i].spec.kind.as_str(), "convert" | "download") { app.draw_widget(i); } }
              app.widedit_live();
              if app.hub.as_ref().is_some_and(|h| h.tab >= 9) { app.draw_hub(); }
@@ -122,7 +122,7 @@ index 0d9fe99..dbca555 100644
          }
      }).expect("convert source");
      // (the launcher's file search done on its thread: the list again, if that's still what's typed (#472))
-@@ -3438,6 +3443,29 @@ fn main() {
+@@ -3566,6 +3571,29 @@ fn main() {
              match to {
                  DropTo::AppImages => { let files = appimages::dropped(&uris); app.add_appimages(files); app.drop_end(n, true); }
                  DropTo::Convert(item) => { app.convert_dropped(&item, &uris); app.drop_end(n, true); }
@@ -152,7 +152,7 @@ index 0d9fe99..dbca555 100644
                  to => {
                      let done = done_tx.clone();
                      std::thread::spawn(move || { let (ok, bad) = drop_files(to, &uris, copy); drop_problems(&bad); let _ = done.send((n, ok)); });
-@@ -11710,7 +11738,7 @@ impl App {
+@@ -11962,7 +11990,7 @@ impl App {
          layer.commit();
          let mut shown = img.clone();
          for px in shown.data_mut().chunks_exact_mut(4) { px.swap(0, 2); }
@@ -161,7 +161,7 @@ index 0d9fe99..dbca555 100644
      }
  
      /// a picture file pinned, its own size, centred on the focused screen
-@@ -12065,7 +12093,7 @@ impl App {
+@@ -12317,7 +12345,7 @@ impl App {
          if pw.pool.is_none() { pw.pool = SlotPool::new((w * h * 4) as usize * 2, &self.shm).ok(); }
          let Some(pool) = &mut pw.pool else { return };
          let Ok((buffer, canvas)) = pool.buffer_exact(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
@@ -170,7 +170,7 @@ index 0d9fe99..dbca555 100644
          let s = pw.layer.wl_surface();
          s.set_buffer_scale(pw.scale);
          s.damage_buffer(0, 0, w, h);
-@@ -12088,6 +12116,7 @@ impl App {
+@@ -12340,6 +12368,7 @@ impl App {
              PointerEventKind::Press { button: 0x110, .. } => {
                  match hit {
                      Some(pin::Hit::Close) => { self.pins.remove(i); return; }
@@ -178,7 +178,7 @@ index 0d9fe99..dbca555 100644
                      Some(pin::Hit::Copy) => { if let Ok(png) = pw.img.encode_png() { std::thread::spawn(move || { if let Ok(mut c) = std::process::Command::new("wl-copy").args(["--type", "image/png"]).stdin(std::process::Stdio::piped()).spawn() { use std::io::Write; if let Some(si) = c.stdin.as_mut() { let _ = si.write_all(&png); } drop(c.stdin.take()); let _ = c.wait(); } }); } return; }
                      Some(pin::Hit::Edit) => {
                          let f = crate::secure::runtime_dir().join(format!("monolith-pin-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
-@@ -12116,7 +12145,7 @@ impl App {
+@@ -12368,7 +12397,7 @@ impl App {
              PointerEventKind::Axis { vertical, .. } => {
                  let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
                  if d == 0.0 { return; }
@@ -187,7 +187,7 @@ index 0d9fe99..dbca555 100644
              }
              _ => return,
          }
-@@ -18742,6 +18771,40 @@ impl App {
+@@ -19253,6 +19282,40 @@ impl App {
          let hit = self.quick[qi].bar.as_ref().and_then(|b| b.hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| h.4));
          let Some(b) = self.quick[qi].bar.as_mut() else { return true };
          let vertical = b.edge == "left" || b.edge == "right";
@@ -228,18 +228,18 @@ index 0d9fe99..dbca555 100644
          let outward = |b: &QuickBar, from: f64, now: f64| -> f32 { let d = (now - from) as f32; match b.edge.as_str() { "left" | "top" => d, _ => -d } };
          match kind {
              PointerEventKind::Enter { .. } => { b.on_it = true; }
-@@ -18814,6 +18877,10 @@ impl App {
-             }
+@@ -19333,6 +19396,10 @@ impl App {
              PointerEventKind::Press { button: 0x110, .. } if b.tool_hits.iter().any(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3) => {
                  let th = b.tool_hits.iter().rev().find(|h| (x as f32) >= h.0 && (x as f32) <= h.0 + h.2 && (y as f32) >= h.1 && (y as f32) <= h.1 + h.3).map(|h| h.4.clone());
+                 let text = matches!(th, Some(quicktools::Hit::NoteText | quicktools::Hit::NoteTitle));
 +                // (files: dragged out once it moves, pressed if it's let go of before that)
 +                if let (Some(quicktools::Hit::Files(f)), PointerEventKind::Press { serial, .. }) = (&th, kind) {
 +                    if !quickfiles::carried(f).is_empty() { HELD_DOWN.with(|h| *h.borrow_mut() = Some((x, y, f.clone(), *serial))); return true; }
 +                }
                  if let Some(th) = th { self.quick_tool_press(qi, th); }
+                 if text { self.quick_pen(qi, x, y, true); }
              }
-             PointerEventKind::Press { button: 0x110, .. } => {
-@@ -18936,6 +19003,8 @@ impl App {
+@@ -19456,6 +19523,8 @@ impl App {
  
      /// the pointer gone from it: put away after its moment (unless pinned or back on it)
      fn quick_hide_later(&mut self, qi: usize) {
@@ -248,7 +248,7 @@ index 0d9fe99..dbca555 100644
          let Some(b) = self.quick.get_mut(qi).and_then(|q| q.bar.as_mut()) else { return };
          if b.pinned { return; }
          b.turn += 1;
-@@ -19128,6 +19197,18 @@ impl App {
+@@ -19674,6 +19743,18 @@ impl App {
                      sk.save_view();
                  }
              }
@@ -267,15 +267,15 @@ index 0d9fe99..dbca555 100644
              Pad | Size => {}
          }
          self.draw_quick(qi);
-@@ -19204,6 +19285,7 @@ impl App {
+@@ -19750,6 +19831,7 @@ impl App {
          let k_open = b.open.now();
          if std::env::var_os("MONOLITH_BAR_DEBUG").is_some() { eprintln!("quick draw: out {k_out:.3} open {k_open:.3} in_frame {} size {:?}", self.in_frame, b.size); }
          // gone into the edge: let go of
 +        if !quickfiles::OUT.swap(b.shown.goal() > 0.0, std::sync::atomic::Ordering::Relaxed) { quickfiles::anew(); }
-         if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; return; }
-         let vertical = b.edge == "left" || b.edge == "right";
-         let (sw, sh) = (b.size.0 as f32, b.size.1 as f32);
-@@ -19314,7 +19396,7 @@ impl App {
+         if b.shown.goal() <= 0.0 && !b.shown.moving() { q.bar = None; stir::drop_pages(); return; }
+         // (folded or only just coming out: what it shows next is there, it doesn't move there)
+         if k_open < 0.01 { stir::forget(); stir::drop_pages(); }
+@@ -19864,7 +19946,7 @@ impl App {
                  let shift = |cb: (f32, f32, f32, f32), d: f32| if vertical { (cb.0, cb.1 + d, cb.2, cb.3) } else { (cb.0 + d, cb.1, cb.2, cb.3) };
                  let d = quicktools::Data { timer: self.timer, notes: &self.quick_notes, stats: &self.stats };
                  let mut draw_tool = |painter: &mut draw::Painter, pm: &mut tiny_skia::PixmapMut, t: &str, cb: (f32, f32, f32, f32), alpha: f32, hover: Option<&quicktools::Hit>| -> Vec<(f32, f32, f32, f32, quicktools::Hit)> {
@@ -284,17 +284,17 @@ index 0d9fe99..dbca555 100644
                          quicktools::paint(painter, pm, sc as f32, t, (cb.0 + 4.0, cb.1 + 4.0, cb.2 - 8.0, cb.3 - 8.0), &self.quick_tools, &d, hover, alpha)
                      } else { quick::paint_placeholder(painter, pm, sc as f32, cb, t, alpha); Vec::new() }
                  };
-@@ -19426,7 +19508,8 @@ impl App {
+@@ -19976,7 +20058,8 @@ impl App {
              }
          }
          // (the stopwatch running and showing: its hundredths move every frame)
 -        let ticking = b.expanded && spec.tools.get(b.tool).is_some_and(|t| t == "timer") && sw_shows;
 +        let ticking = b.expanded && spec.tools.get(b.tool).is_some_and(|t| t == "timer") && sw_shows
 +            || b.expanded && spec.tools.get(b.tool).is_some_and(|t| t == "files") && quickfiles::MOVING.load(std::sync::atomic::Ordering::Relaxed);
-         let moving = b.shown.moving() || b.open.moving() || b.drag.is_some() || b.sel.moving() || b.leaving.is_some() || b.cw.moving() || b.ch.moving() || ticking;
+         let (stirs, due) = if b.expanded { stir::wants() } else { (false, None) };
+         let moving = stirs || b.shown.moving() || b.open.moving() || b.drag.is_some() || b.sel.moving() || b.leaving.is_some() || b.cw.moving() || b.ch.moving() || ticking;
          // (the pad held: it's drawn as the pointer moves, not on a clock)
-         if moving && !b.frame_asked { b.frame_asked = true; s.frame(&self.qh, FrameCallbackData(s.clone())); }
-@@ -22662,16 +22745,16 @@ fn sleep_watch(tx: channel::Sender<()>, locked: std::sync::mpsc::Receiver<()>) {
+@@ -23296,16 +23379,16 @@ fn sleep_watch(tx: channel::Sender<()>, locked: std::sync::mpsc::Receiver<()>) {
  // ── drag and drop: files from an app (text/uri-list) on the AppImages window, on a desktop
  // icon that takes them (the Trash, Home, a folder), or files and links on a Convert widget ──
  use smithay_client_toolkit::data_device_manager::{data_device::DataDeviceHandler, data_offer::{DataOfferHandler, DragOffer}};
@@ -314,7 +314,7 @@ index 0d9fe99..dbca555 100644
      want.iter().copied().find(|m| offered.iter().any(|t| t == m))
  }
  
-@@ -22689,7 +22772,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
+@@ -23323,7 +23406,7 @@ fn drop_files(to: DropTo, uris: &str, copy: bool) -> (bool, Vec<String>) {
          DropTo::Trash if copy => (false, vec!["Only a move goes to the Trash".into()]),
          DropTo::Trash => if deskicons::to_trash(&files) { (true, Vec::new()) } else { (false, vec!["The Trash didn't take them".into()]) },
          DropTo::Into(dir) => { let bad = put_into(&files, &dir, copy); (bad.is_empty(), bad) }
@@ -323,7 +323,7 @@ index 0d9fe99..dbca555 100644
      }
  }
  
-@@ -22789,6 +22872,7 @@ impl App {
+@@ -23423,6 +23506,7 @@ impl App {
      /// where files held over a surface would go
      fn drop_target(&self, surface: &wl_surface::WlSurface) -> Option<DropTo> {
          if self.appimg_win.as_ref().is_some_and(|w| w.p.layer.wl_surface() == surface && w.p.closing.is_none()) { return Some(DropTo::AppImages); }
@@ -331,7 +331,7 @@ index 0d9fe99..dbca555 100644
          // (the Convert and Download menus)
          if let Some(h) = self.hub.as_ref().filter(|h| h.tab >= 9 && h.p.layer.wl_surface() == surface && h.p.closing.is_none()) { return Some(DropTo::Convert(if h.tab == 10 { wconvert::MENU_DOWN } else { wconvert::MENU }.into())); }
          // (a Convert widget: each widget is its own surface)
-@@ -22796,6 +22880,36 @@ impl App {
+@@ -23430,6 +23514,36 @@ impl App {
          self.icon_drop_into(surface).map(|(_, to)| to)
      }
  
@@ -368,7 +368,7 @@ index 0d9fe99..dbca555 100644
      /// files or links dropped on a Convert widget: made into the format it has picked
      fn convert_dropped(&mut self, item: &str, text: &str) {
          if item == wconvert::MENU_DOWN { wdownload::dropped(item, text); return; }
-@@ -22808,10 +22922,23 @@ impl App {
+@@ -23442,10 +23556,23 @@ impl App {
  }
  
  impl DataDeviceHandler for App {
@@ -393,7 +393,7 @@ index 0d9fe99..dbca555 100644
              // (copied, never moved: the originals stay where they are)
              Some(DropTo::Convert(item)) => {
                  let mime = offer.with_mime_types(|m| drop_mime(&DropTo::Convert(item.clone()), m));
-@@ -22843,11 +22970,16 @@ impl DataDeviceHandler for App {
+@@ -23477,11 +23604,16 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { if w.st.drop_hover { w.st.drop_hover = false; self.draw_appimages(); } }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -410,7 +410,7 @@ index 0d9fe99..dbca555 100644
          let up = island::Spec::of(&prefs::load()).side != 0;
          let Some((t, out)) = self.bars.iter().find(|b| b.layer.wl_surface() == &offer.surface).and_then(|b| {
              let at = if up { y } else { x };
-@@ -22860,6 +22992,7 @@ impl DataDeviceHandler for App {
+@@ -23494,6 +23626,7 @@ impl DataDeviceHandler for App {
          if let Some(w) = &mut self.appimg_win { w.st.drop_hover = false; }
          self.icon_drop_hover(None);
          wconvert::hover(None);
@@ -418,7 +418,7 @@ index 0d9fe99..dbca555 100644
          let Some(offer) = self.data_dev.as_ref().filter(|d| d.inner() == dev).and_then(|d| d.data().drag_offer()) else { return };
          let Some(to) = self.drop_target(&offer.surface) else { return };
          let mime = offer.with_mime_types(|m| drop_mime(&to, m)).unwrap_or("text/uri-list");
-@@ -22916,11 +23049,32 @@ impl App {
+@@ -23550,11 +23683,32 @@ impl App {
      }
  }
  
@@ -2072,10 +2072,10 @@ index 0000000..df4de8b
 +    }
 +}
 diff --git a/monolith/native/bar/src/quicktools.rs b/monolith/native/bar/src/quicktools.rs
-index 071772c..8063f79 100644
+index 3be72bd..2bfb305 100644
 --- a/monolith/native/bar/src/quicktools.rs
 +++ b/monolith/native/bar/src/quicktools.rs
-@@ -35,6 +35,8 @@ pub enum Hit {
+@@ -36,6 +36,8 @@ pub enum Hit {
      DTool(&'static str), Ink(usize), Size, Undo, Redo, Clear, CopyDrawing, PasteDrawing, SaveDrawing, Grid, Snap, ZoomOut, Zoom100, ZoomIn, Fit, Pad,
      /// the whiteboard: this drawing on the whole screen
      Board,
@@ -2084,7 +2084,7 @@ index 071772c..8063f79 100644
  }
  
  /// each tool's own state, kept while the shell runs (what's typed, what's picked)
-@@ -291,20 +293,20 @@ pub fn calc_history() -> Vec<(String, String)> {
+@@ -294,20 +296,20 @@ pub fn calc_history() -> Vec<(String, String)> {
  
  fn alpha(c: Color, a: f32) -> Color { let mut x = c; x.set_alpha((x.alpha() * a).clamp(0.0, 1.0)); x }
  
@@ -2110,7 +2110,7 @@ index 071772c..8063f79 100644
      let mut t = t.to_string();
      if text_w(p, &t, px, k, s) <= room { return t; }
      while t.chars().count() > 1 && text_w(p, &format!("{t}…"), px, k, s) > room { t.pop(); }
-@@ -320,7 +322,7 @@ fn chip(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, h: f32, label: &str
+@@ -325,7 +327,7 @@ fn chip(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, h: f32, label: &str
  }
  /// chips that wrap onto more lines; returns their height
  #[allow(clippy::too_many_arguments)]
@@ -2119,18 +2119,18 @@ index 071772c..8063f79 100644
      let (mut cx, mut cy) = (x, y);
      let h = 28.0;
      for (i, l) in labels.iter().enumerate() {
-@@ -335,7 +337,7 @@ fn chips(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, labels: &[
+@@ -340,7 +342,7 @@ fn chips(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, labels: &[
  }
  /// a button: icon and words, the accent one when it's the main thing
  #[allow(clippy::too_many_arguments)]
 -fn button(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, icon: &str, label: &str, primary: bool, lit: bool, ik: &Ink, s: f32) {
 +pub(crate) fn button(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, icon: &str, label: &str, primary: bool, lit: bool, ik: &Ink, s: f32) {
-     rbox(pm, x, y, w, h, 0.0, if primary { if lit { alpha(ik.accent, 0.85) } else { ik.accent } } else if lit { ik.control } else { ik.high }, s);
-     let fg = if primary { ik.on_accent } else { ik.text };
-     let tw = text_w(p, label, 13.0, 5, s) + if icon.is_empty() { 0.0 } else { 24.0 };
-@@ -343,9 +345,12 @@ fn button(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, i
-     if !icon.is_empty() { glyph_f(p, pm, icon, tx + 9.0, y + h / 2.0, 18.0, fg, s, primary); tx += 24.0; }
-     p.text_k(pm, label, tx * s, (y + h / 2.0) * s, 13.0 * s, fg, 5);
+     button_as(p, pm, label, 1.0, (x, y, w, h), icon, label, primary, lit, ik, s);
+ }
+ /// the same for one whose words change (Pause, Resume): `kind` is what it's known by, `a` how much
+@@ -359,9 +361,12 @@ fn button_as(p: &mut Painter, pm: &mut PixmapMut, kind: &str, a: f32, (x, y, w,
+     if !icon.is_empty() { stir::icon(p, pm, &format!("btni{kind}"), icon, tx + 9.0, y + h / 2.0, 18.0, fg, primary, s); tx += 24.0; }
+     stir::words(p, pm, &format!("btnw{kind}"), label, tx, y + h / 2.0, 13.0, fg, 5, 0.0, kind == "timerstart", s);
  }
 -fn title(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, t: &str, ik: &Ink, s: f32) { p.text_k(pm, t, x * s, (y + 11.0) * s, 16.0 * s, ik.text, 5); }
 +pub(crate) fn title(p: &mut Painter, pm: &mut PixmapMut, x: f32, y: f32, t: &str, ik: &Ink, s: f32) { p.text_k(pm, t, x * s, (y + 11.0) * s, 16.0 * s, ik.text, 5); }
@@ -2143,7 +2143,7 @@ index 071772c..8063f79 100644
      let stroke = |pm: &mut PixmapMut, a0: f32, a1: f32, col: Color| {
          let mut pb = PathBuilder::new();
          let n = ((a1 - a0).abs() / 0.05).ceil().max(2.0) as usize;
-@@ -361,7 +366,8 @@ fn ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, frac: f32, col: Co
+@@ -377,7 +382,8 @@ fn ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, frac: f32, col: Co
      };
      stroke(pm, 0.0, 2.0 * PI, track);
      let f = frac.clamp(0.0, 1.0);
@@ -2153,7 +2153,7 @@ index 071772c..8063f79 100644
  }
  
  /// the open tool in its room `cb` (logical: x, y, w, h); returns what can be pressed
-@@ -379,6 +385,7 @@ pub fn paint(p: &mut Painter, pm: &mut PixmapMut, s: f32, tool: &str, cb: (f32,
+@@ -397,6 +403,7 @@ pub fn paint(p: &mut Painter, pm: &mut PixmapMut, s: f32, tool: &str, cb: (f32,
              "notes" => notes(p, &mut lm, s, room, st, d, hover, &mut hits),
              "timer" => timer(p, &mut lm, s, room, st, d, hover, &mut hits),
              "usage" => usage(p, &mut lm, s, room, st, d, hover, &mut hits),

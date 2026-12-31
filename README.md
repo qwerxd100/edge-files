@@ -30,9 +30,9 @@ Results are saved beside the original and never over another file. Everything bu
 and getting a linked file runs on your computer. **Find it online sends the picture to Google**, only when you press it.
 Only Organize moves your files. It refuses your home folder and code projects.
 
-There are two versions.
+There are two versions. The standalone one is the one to pick, also if you run Monolith: updates of the shell don't touch it.
 
-## Without Monolith
+## Standalone
 
 Python, no build. Install what it needs, for example on Arch:
 
@@ -47,7 +47,7 @@ git clone https://github.com/qwerxd100/edge-files && cd edge-files && ./install.
 ```
 
 It needs GTK 4.12 or newer. This puts it in `~/.local/share/edge-files`, links it in `~/.local/bin` and
-starts it with your desktop through a systemd user service. To update, `git pull` and run it again. If your compositor doesn't
+starts it with your desktop through a systemd user service, which also starts it again if it ever stops. To update, `git pull` and run it again. If your compositor doesn't
 start `graphical-session.target`, run `edge-files` from its autostart instead.
 `./install.sh remove` takes it away.
 
@@ -64,13 +64,13 @@ Tested on niri. On KWin (KDE Plasma) it was only checked that it starts, on two 
 Hyprland and Sway have layer shell too, but weren't tried. GNOME has none, so there it opens as an ordinary
 window, without the edge and pinning.
 
-## With Monolith
+## Built into Monolith
 
 If you run the [Monolith](https://github.com/apolloKapa/monolith) shell, the patch adds a Files tool and the search to its
-own Quick access menu. It's made for Monolith 8.2.1 and needs Rust 1.94 or newer. It runs the background model itself, without onnxruntime. Next to the `edge-files` folder:
+own Quick access menu. It's made for Monolith 8.2.6 and needs Rust 1.94 or newer. It runs the background model itself, without onnxruntime. Next to the `edge-files` folder:
 
 ```bash
-git clone --branch v8.2.1 https://github.com/apolloKapa/monolith && cd monolith
+git clone --branch v8.2.6 https://github.com/apolloKapa/monolith && cd monolith
 git apply ../edge-files/monolith/files-tool.patch
 cd monolith/native/bar && cargo build --release
 cp ~/.local/bin/monolith-bar ~/.local/bin/monolith-bar.before-files
@@ -79,7 +79,7 @@ monolith restart
 ```
 
 It also makes the wheel zoom Monolith's pinned pictures (see-through moved to a button). A Monolith update
-replaces the program, so the patch has to be applied again. This isn't part of Monolith or endorsed by it.
+replaces the program, so the patch has to be applied and built again after each one; the standalone version doesn't have that problem. This isn't part of Monolith or endorsed by it.
 
 Don't run both versions at once: they share the same edge.
 

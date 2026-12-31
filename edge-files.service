@@ -2,10 +2,12 @@
 Description=Files menu at the edge of the screen
 PartOf=graphical-session.target
 After=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=%h/.local/bin/edge-files
-Restart=on-failure
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=graphical-session.target
