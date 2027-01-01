@@ -1,7 +1,7 @@
 # Quick access's mini browser: what was dragged to the edge, searched for in a small window there
 # (arguments: SCREEN BACKGROUND BOX TEXT ACCENT. What to look for comes on stdin, up to its end: started while
 # something is still dragged, it's ready by the time it's let go. Nothing came: it ends, never seen.
-# "\x1ftranslate\x1f" before it: translated instead; "\x1fpicture\x1f": a picture's path, looked up by what's in it)
+# "\x1ftranslate\x1f" before it: translated instead ("translate de": into that); "\x1fpicture\x1f": a picture's path, looked up by what's in it)
 import base64, ctypes, json, os, re, shutil, subprocess, sys, threading
 from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, urlsplit
@@ -68,9 +68,9 @@ def address(q, url, dark):
 # (the language picked on the translator's page the last time)
 SPOKEN = Path(GLib.get_user_state_dir()) / "quick-search-language"
 
-def translator(q):
-    """the translator's page for `q`: into the language picked there last, else the system's; what's in it already, into English"""
-    try: to = SPOKEN.read_text().strip()
+def translator(q, to=""):
+    """the translator's page for `q`: into `to`, else the language picked there last, else the system's; what's in it already, into English"""
+    try: to = to or SPOKEN.read_text().strip()
     except OSError: to = ""
     if not re.fullmatch(r"[a-zA-Z-]{2,10}", to):
         names = [os.environ.get(k, "")[:2] for k in ("LC_ALL", "LC_MESSAGES", "LANG", "LC_TIME", "LC_NUMERIC")]
@@ -110,7 +110,7 @@ class App(Gtk.Application if WebKit else object):
         if how == "picture":
             try: self.view.load_html(lens(what), "https://lens.google.com/")
             except OSError: pass
-        elif how == "translate": self.asked = translator(what); self.view.load_uri(self.asked)
+        elif how.startswith("translate"): self.asked = translator(what, how[10:]); self.view.load_uri(self.asked)
         else:
             at = address(what, self.engine, self.dark)
             self.light_up(at); self.view.load_uri(at)
@@ -260,10 +260,11 @@ if sys.argv[1:] == ["test"]:
     assert [is_dark(s, b) for s, b in ((1, "#ffffff"), (2, "#000000"), (0, "#15181c"), (0, "#f4f4f4"))] == [True, False, True, False]
     SPOKEN = Path("/dev/null/none"); os.environ.update(LC_ALL="", LC_MESSAGES="", LANG="en_US.UTF-8", LC_TIME="uk_UA.UTF-8")
     assert "&tl=uk&op=translate&text=good+day%26" in translator("good day&") and "&tl=en&" in translator("добрый день ok")
+    assert "&tl=zh-CN&" in translator("добрый день", "zh-CN") and "&tl=en&" in translator("добрый день", "ru")
     print(engine())
 elif __name__ == "__main__":
     q = "" if WebKit and not taken() else sys.stdin.read()
     if WebKit and (q.strip() or not taken()): App().run(["quick-search", *sys.argv[1:6], q])
     elif q.startswith("\x1fpicture"): sys.exit("It needs WebKitGTK 6.0")
-    elif q.startswith("\x1f"): Gio.AppInfo.launch_default_for_uri(translator(q.split("\x1f", 2)[2]), None)
+    elif q.startswith("\x1f"): Gio.AppInfo.launch_default_for_uri(translator(q.split("\x1f", 2)[2], q.split("\x1f", 2)[1][10:]), None)
     elif q.strip(): Gio.AppInfo.launch_default_for_uri(address(q, engine(), False), None)

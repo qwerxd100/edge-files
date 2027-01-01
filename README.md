@@ -80,8 +80,11 @@ git clone https://github.com/qwerxd100/edge-files && cd edge-files && ./monolith
 It builds your version of Monolith with the patch (a few minutes, a notification says when) and starts Monolith again.
 A Monolith update replaces the program and Files with it: this notices, builds the new version and puts Files back.
 Meanwhile, or if the patch doesn't fit a new version, the standalone menu takes over if you've installed it.
-The patch is made for 8.2.6. `./monolith/keep.sh remove` puts Monolith's own program back.
+The patch is made for 8.2.6 and tried on 8.3.0. `./monolith/keep.sh remove` puts Monolith's own program back.
 For a newer edge-files: `git pull`, then `remove` and `install` again.
+
+There's a **Translate** tab in this one too: the whole screen in another language, each text where it stands, or the text you
+copied. Pick from 35 languages. Google's translator gets the text, never the picture. Esc goes back.
 
 While a game runs, Monolith keeps its Quick access menu away. To have it then too, though not over full-screen apps:
 `monolith set quick.offInGameMode false`.

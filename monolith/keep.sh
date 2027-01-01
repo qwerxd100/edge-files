@@ -11,7 +11,7 @@ units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/monolith-target}" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
-has() { grep -aq 'Remove background' "$1"; }
+has() { grep -aq 'danielgatis/rembg' "$1"; } # (only the patch has it)
 state() { cat "$ver" 2>/dev/null; cksum < "$bin" 2>/dev/null; }
 tell() { echo "$1. ${2:-}"; notify-send -a "Files menu" "$1" "${2:-}" 2>/dev/null || true; }
 alone() { systemctl --user "$1" edge-files.service 2>/dev/null || true; }
@@ -43,7 +43,7 @@ build() { # the installed version with the patch: printed is the program
 }
 
 look() {
-    [ -x "$bin" ] || return 0
+    [ -x "$bin" ] || { alone start; return 0; }
     # (an update still going on: until it has settled)
     now="$(state)"; while sleep "${SETTLE:-15}"; was="$now"; now="$(state)"; [ "$was" != "$now" ]; do :; done
     if has "$bin"; then alone stop; return 0; fi
