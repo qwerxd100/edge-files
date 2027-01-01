@@ -12,7 +12,10 @@ For Linux on Wayland.
 - **Remove a background**: a plain colour at once, anything else with a model that runs on your computer
 - **Get the text** out of a picture or a PDF, copied and saved
 - **Pin a picture** over your windows: drag to move, wheel to zoom, double-click to close
-- **PDF and ZIP**: pictures to PDF, PDFs joined, anything packed
+- **PDF**: pictures, Word, Excel and PowerPoint files to PDF, PDFs joined, split, or turned into pictures
+- **ZIP**: anything packed; ZIP, RAR, 7Z and TAR unpacked
+- **Remove metadata** from photos and videos: where, when and with what they were taken
+- **Make a video** of one picture and one song
 - **Send to phone** through LocalSend
 - **Find a picture online** with Google Lens, or open the QR code on it
 - **Organize a folder** into Pictures, Documents and so on, with undo
@@ -54,6 +57,7 @@ start `graphical-session.target`, run `edge-files` from its autostart instead.
 Without ffmpeg, Tesseract or another tool, only the actions that use it fail, and they say what's missing.
 `python-onnxruntime-cpu` is for backgrounds that aren't one colour: the first one fetches the model (IS-Net from
 [rembg](https://github.com/danielgatis/rembg), 179 MB). Send to phone shows up once LocalSend is installed.
+Documents to PDF need LibreOffice (`libreoffice-fresh`).
 Text is read in the languages you have Tesseract data for.
 
 Without WebKitGTK, a search opens in your browser. The search engine is read from browsers built on Chromium

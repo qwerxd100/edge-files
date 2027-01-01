@@ -28,6 +28,9 @@ FOLDERS = {"Documents": "pdf doc docx odt rtf txt md xls xlsx ods csv ppt pptx o
            "Archives": "zip rar 7z tar gz xz zst bz2 tgz".split(),
            "Programs": "appimage deb rpm flatpakref exe msi apk jar iso".split()}
 
+OFFICE = set("doc docx docm odt rtf xls xlsx xlsm ods ppt pptx pptm ppsx odp".split())
+ARCHIVE = set("zip rar 7z tar gz xz zst bz2 tgz txz tbz2 tzst".split())
+
 class Failed(Exception): pass
 
 # ── files ──
@@ -36,7 +39,7 @@ def ext(f): return f.suffix[1:].lower()
 def kind(f):
     if f.is_dir(): return "dir"
     e = ext(f)
-    return "pdf" if e == "pdf" else "picture" if e in PICTURE else "sound" if e in SOUND else "video" if e in VIDEO else "other"
+    return "pdf" if e == "pdf" else "picture" if e in PICTURE else "sound" if e in SOUND else "video" if e in VIDEO else "office" if e in OFFICE else "archive" if e in ARCHIVE else "other"
 def size(f):
     try: return f.stat().st_size
     except OSError: return 0
@@ -156,11 +159,11 @@ class Job:
             try: os.killpg(p.pid, signal.SIGTERM)
             except ProcessLookupError: pass
 
-    def run(self, *cmd, line=None):
+    def run(self, *cmd, line=None, cwd=None):
         """a program in its own process group, so stopping it stops what it started too"""
         if self.stopped: raise Failed("Stopped")
         with tempfile.TemporaryFile() as err:
-            try: p = self.proc = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, start_new_session=True)
+            try: p = self.proc = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, start_new_session=True, cwd=cwd)
             except FileNotFoundError: raise Failed(f"Needs {cmd[0]}, which isn't installed")
             if self.stopped: self.stop()
             said = []
@@ -198,6 +201,30 @@ def make(job, stem, e, work):
         if job.stopped: raise Failed("Stopped")
         return place(tmp, folder, stem, e)
     finally: tmp.unlink(missing_ok=True)
+
+def make_dir(job, name, work):
+    """what `work` puts in a hidden folder, given its place beside the original: one thing under its own name, more as the folder `name`"""
+    folder = beside(job.files[0])
+    tmp = folder / f".edge-files-{os.getpid()}-{job.id}.d"
+    tmp.mkdir()
+    try:
+        work(tmp)
+        if job.stopped: raise Failed("Stopped")
+        l = list(tmp.iterdir())
+        if not l: raise Failed("Nothing came out")
+        return put(l[0], folder, l[0].name) if len(l) == 1 else put(tmp, folder, name)
+    finally: shutil.rmtree(tmp, ignore_errors=True)
+
+def put(f, folder, name):
+    """a file or a folder moved as `name`, else `name (2)`...: the name is taken first, empty, so nothing is ever replaced"""
+    d = f.is_dir() and not f.is_symlink()
+    stem, e = (name, "") if d else os.path.splitext(name)
+    for n in itertools.count(1):
+        to = folder / (name if n == 1 else f"{stem} ({n}){e}")
+        try: to.mkdir() if d else to.touch(exist_ok=False)
+        except FileExistsError: continue
+        try: return f.rename(to)
+        except OSError: to.rmdir() if d else to.unlink(); raise
 
 # ── the work ──
 
@@ -390,6 +417,62 @@ def pdf(job):
     if kind(job.files[0]) == "pdf": return make(job, "Joined", "pdf", lambda t: job.run("pdfunite", *job.files, t))
     return make(job, job.files[0].stem, "pdf", lambda t: job.run(MAGICK, *map(first, job.files), "-auto-orient", "-background", "white", "-alpha", "remove", plain(t)))
 
+def office(job):
+    f = job.files[0]
+    def work(t):
+        if not (soffice := shutil.which("soffice") or shutil.which("libreoffice")): raise Failed("Needs LibreOffice, which isn't installed")
+        # (with settings of its own: open already, it would hand the work to that window)
+        with tempfile.TemporaryDirectory() as own: job.run(soffice, f"-env:UserInstallation={Path(own).as_uri()}", "--headless", "--norestore", "--convert-to", "pdf", "--outdir", t, f)
+    return make_dir(job, f.stem, work)
+
+def unpack(job):
+    f = job.files[0]
+    def work(t):
+        try:
+            if re.search(r"\.(tar(\.\w+)?|tgz|txz|tbz2|tzst)$", f.name.lower()): job.run("tar", "--force-local", "--no-same-owner", "-C", t, "-xf", f)
+            else: job.run(ZIP, "x", "-spd", "-bso0", "-bsp0", "-y", "-p", f"-o{t}", "--", f)  # (no password given: it's said, not asked for)
+        except Failed as e: raise Failed("It's locked with a password") if "password" in str(e).lower() else e
+        # (folders it made read-only couldn't be moved or cleared away)
+        finally: subprocess.run(["chmod", "-R", "u+rwX", "--", t], stderr=subprocess.DEVNULL)
+    return make_dir(job, f.stem.removesuffix(".tar"), work)
+
+def pages(job):
+    f = job.files[0]
+    return make_dir(job, f"{f.stem} (pages)", lambda t: job.run("pdftoppm", "-png", "-r", "150", f, t / f.stem))
+
+def split(job):
+    f = job.files[0]
+    def work(t):
+        # (it reads any % in the name it's given: from inside the folder)
+        job.run("pdfseparate", f, "page %03d.pdf", cwd=t)
+        if len(list(t.iterdir())) == 1: raise Failed("It has one page only")
+    return make_dir(job, f"{f.stem} (split)", work)
+
+def clean(job):
+    """who, where and when left out"""
+    f = job.files[0]
+    if kind(f) == "video": return make(job, f"{f.stem} (clean)", ext(f), lambda t: ffmpeg(job, f, t, [*MAP, "-map", "0:s?", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1"]))
+    e = "jpg" if ext(f) in ("jpeg", "ico") else ext(f)
+    def work(t):
+        with tempfile.TemporaryDirectory() as d:
+            # (its colour profile says nothing of anyone, and without it the colours are off)
+            try: job.run(MAGICK, first(f), f"icc:{d}/icc"); icc = ["-profile", f"{d}/icc"]
+            except Failed: icc = []
+            job.run(MAGICK, plain(f) if e in ("gif", "webp", "tif", "tiff") else first(f), "-auto-orient", "-strip", *icc, *(["-quality", 95] if e in ("webp", "avif", "heic", "heif", "jxl") else []),
+                "-define", "png:exclude-chunks=date,tIME", plain(t))
+    return make(job, f"{f.stem} (clean)", e, work)
+
+def song(job):
+    """a picture with a song: a video"""
+    pic, tune = sorted(job.files, key=lambda f: kind(f) == "sound")
+    if not (secs := length(tune)): raise Failed("Can't tell how long it is")
+    def work(t):
+        with tempfile.TemporaryDirectory() as d:
+            job.run(MAGICK, first(pic), "-auto-orient", "-background", "white", "-alpha", "remove", "-resize", "1920x1920>", f"{d}/a.png")
+            ffmpeg(job, tune, t, ["-map", "0:v:0", "-map", "1:a:0", "-t", secs, "-c:v", "libx264", "-tune", "stillimage", "-crf", "20", "-pix_fmt", "yuv420p", "-vf", EVEN, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
+                ["-loop", "1", "-framerate", "10", "-i", f"{d}/a.png"], secs)
+    return make(job, tune.stem, "mp4", work)
+
 def thumb_of(f):
     """a picture or a clip, small"""
     if kind(f) == "video": cmd = ["timeout", "10", "ffmpeg", "-nostdin", "-loglevel", "error", "-i", f, "-map", "0:v:0", "-frames:v", "1", "-vf", "thumbnail=30,scale=160:-2", "-f", "image2pipe", "-c:v", "png", "-"]
@@ -551,6 +634,7 @@ class Row(Gtk.Box):
         if j.state == "stopped": return "Stopped", j.name
         if j.work is organize: return "Folder organized", "Drop it again to undo"
         if j.work is undo: return "Files are back", j.name
+        if j.out.is_dir(): return j.out.name, f"{len(list(j.out.iterdir()))} files in a folder"
         was = sum(size(f) for f in j.files if f.is_file())
         return j.out.name, f"{human(was)} → {human(size(j.out))}" if was else human(size(j.out))
 
@@ -899,13 +983,20 @@ class App(Gtk.Application):
             a.append(("x-office-document", "To PDF", lambda: job("Making a PDF", pdf, True)))
             if one: a.append(("image-x-generic", "Find it online", lambda: self.search(f"\x1fpicture\x1f{self.files[0]}")))
             if self.qr: a.append(("scanner", "Open the QR code", self.open_code))
+            if not any(ext(f) == "svg" for f in self.files): a.append(("security-high", "Remove metadata", lambda: job("Removing metadata", clean)))
         if k in ("video", "sound") and one and self.secs > 1: a.append(("edit-cut", "Trim", lambda: self.go("trim")))
         if k == "video":
             a.append(("audio-x-generic", "Get the sound", lambda: job("Getting the sound", convert("mp3"))))
             a.append(("audio-volume-muted", "Remove sound", lambda: job("Removing sound", mute)))
+            a.append(("security-high", "Remove metadata", lambda: job("Removing metadata", clean)))
         if k == "pdf":
             a.append(("edit-find", "Get the text", lambda: job("Reading text", text)))
+            a.append(("image-x-generic", "To pictures", lambda: job("Making pictures", pages)))
+            a.append(("view-paged", "Split pages", lambda: job("Splitting pages", split)))
             if not one: a.append(("list-add", "Join into one", lambda: job("Joining", pdf, True)))
+        if k == "office": a.append(("x-office-document", "To PDF", lambda: job("Making a PDF", office)))
+        if k == "archive": a.append(("folder-open", "Unpack", lambda: job("Unpacking", unpack)))
+        if sorted(map(kind, self.files)) == ["picture", "sound"]: a.append(("video-x-generic", "Make a video", lambda: job("Making a video", song, True)))
         if k == "dir" and one:
             if plan(self.files[0]): a.append(("folder", "Organize", lambda: self.go("organize")))
             if str(self.files[0]) in journal(): a.append(("edit-undo", "Undo organizing", lambda: job("Putting files back", undo)))

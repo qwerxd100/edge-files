@@ -128,6 +128,48 @@ class Work(unittest.TestCase):
         self.assertEqual(kinds.strip(), "video")
         for to in "mp3", "gif": self.do(e.convert(to), cut)
 
+    def names(self, d): return sorted(p.name for p in d.iterdir())
+
+    def test_archives(self):
+        i, o = self.d / "in", self.d / "50% out"; (i / "deep").mkdir(parents=True); o.mkdir()
+        for n in "a.txt", "b.txt", "deep/c.txt": (i / n).write_text(n)
+        subprocess.run(f"""{e.ZIP} a -bso0 '../50% out/two.zip' a.txt b.txt && {e.ZIP} a -bso0 '../50% out/one.7z' a.txt && {e.ZIP} a -bso0 -psecret '../50% out/locked.zip' a.txt &&
+            chmod 555 deep && tar -czf '../50% out/x:y.tar.gz' deep && tar -cf '../50% out/up.tar' -P ../in/a.txt b.txt; chmod 755 deep""", shell=True, cwd=i, check=True)
+        un = lambda n: self.do(e.unpack, o / n).name
+        self.assertEqual([un("two.zip"), un("two.zip"), un("one.7z"), un("one.7z"), un("x:y.tar.gz")], ["two", "two (2)", "a.txt", "a (2).txt", "deep"])
+        self.assertEqual((o / "two/b.txt").read_text(), "b.txt")
+        with self.assertRaisesRegex(e.Failed, "password"): un("locked.zip")
+        try: un("up.tar")  # (a name that climbs out of the folder stays in it)
+        except e.Failed: pass
+        self.assertEqual((i / "a.txt").read_text(), "a.txt")
+        (o / "bad.zip").write_text("no")
+        with self.assertRaises(e.Failed): un("bad.zip")
+        self.assertFalse([n for n in self.names(o) if n.startswith(".")])
+
+    def test_documents_and_pages(self):
+        d = self.d / "50% %d"; d.mkdir()
+        sh(e.MAGICK, "-size", "200x300", "xc:red", "xc:blue", self.d / "two.pdf"); sh(e.MAGICK, "-size", "200x300", "xc:red", self.d / "one.pdf")
+        for n in "two.pdf", "one.pdf": (self.d / n).rename(d / n)
+        self.assertEqual(self.names(self.do(e.pages, d / "two.pdf")), ["two-1.png", "two-2.png"])
+        self.assertEqual(self.names(self.do(e.split, d / "two.pdf")), ["page 001.pdf", "page 002.pdf"])
+        self.assertEqual(self.do(e.pages, d / "one.pdf").name, "one-1.png")
+        with self.assertRaisesRegex(e.Failed, "one page"): self.do(e.split, d / "one.pdf")
+        if e.shutil.which("soffice"):
+            (d / "letter.rtf").write_text(r"{\rtf1 Hello there}")
+            p = self.do(e.office, d / "letter.rtf"); self.assertEqual(p.name, "letter.pdf")
+            self.assertIn("Hello there", subprocess.check_output(["pdftotext", p, "-"], text=True))
+        self.assertEqual(self.names(d)[0][0] != ".", True)
+
+    def test_metadata_and_a_song(self):
+        for n in "a.jpg", "a.png": sh(e.MAGICK, "-size", "301x201", "plasma:red-blue", "-set", "comment", "SECRET", self.d / n)
+        sh("ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=2", "-metadata", "title=SECRET", "-metadata", "location=+50.45+030.52/", "-pix_fmt", "yuv420p", self.d / "a.mp4")
+        for n in "a.jpg", "a.png", "a.mp4":
+            self.assertIn(b"SECRET", (self.d / n).read_bytes())
+            b = self.do(e.clean, self.d / n).read_bytes()
+            for t in b"SECRET", b"+50.45", b"date:": self.assertNotIn(t, b)
+        sh("ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=duration=3", self.d / "tune.mp3")
+        v = self.do(e.song, self.d / "tune.mp3", self.d / "a.jpg"); self.assertEqual(v.name, "tune.mp4"); self.assertAlmostEqual(e.length(v), 3, delta=0.2)
+
     def test_stop(self):
         j = e.Job([self.d], "", lambda j: j.run("sleep", "20"))
         e.threading.Timer(0.3, j.stop).start(); j.go()

@@ -1,5 +1,5 @@
 diff --git a/monolith/native/bar/src/clips.rs b/monolith/native/bar/src/clips.rs
-index feb57fe..02b88e7 100644
+index feb57fe3..02b88e7f 100644
 --- a/monolith/native/bar/src/clips.rs
 +++ b/monolith/native/bar/src/clips.rs
 @@ -798,7 +798,7 @@ pub fn share(c: &Clip, lasts: &str, done: &mut dyn FnMut(f32)) -> Result<String,
@@ -13,7 +13,7 @@ index feb57fe..02b88e7 100644
      let put = c.stdin.take().is_some_and(|mut i| i.write_all(t.as_bytes()).is_ok());
 diff --git a/monolith/native/bar/src/cutout.rs b/monolith/native/bar/src/cutout.rs
 new file mode 100644
-index 0000000..eb36a77
+index 00000000..eb36a770
 --- /dev/null
 +++ b/monolith/native/bar/src/cutout.rs
 @@ -0,0 +1,66 @@
@@ -84,7 +84,7 @@ index 0000000..eb36a77
 +    (v.len() == SIDE * SIDE && hi > lo).then(|| v.iter().map(|x| ((x - lo) / (hi - lo) * 255.0) as u8).collect())
 +}
 diff --git a/monolith/native/bar/src/main.rs b/monolith/native/bar/src/main.rs
-index 7d89b1c..089b2ef 100644
+index 7d89b1c3..089b2efd 100644
 --- a/monolith/native/bar/src/main.rs
 +++ b/monolith/native/bar/src/main.rs
 @@ -189,6 +189,9 @@ mod thrown;
@@ -506,7 +506,7 @@ index 7d89b1c..089b2ef 100644
              Some(_) => offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move),
              None => {}
 diff --git a/monolith/native/bar/src/niri.rs b/monolith/native/bar/src/niri.rs
-index 3957669..53729cf 100644
+index 39576695..53729cf2 100644
 --- a/monolith/native/bar/src/niri.rs
 +++ b/monolith/native/bar/src/niri.rs
 @@ -40,6 +40,8 @@ pub struct State {
@@ -573,7 +573,7 @@ index 3957669..53729cf 100644
 +    }
 +}
 diff --git a/monolith/native/bar/src/pin.rs b/monolith/native/bar/src/pin.rs
-index 4816094..d7e6a1e 100644
+index 48160940..d7e6a1e4 100644
 --- a/monolith/native/bar/src/pin.rs
 +++ b/monolith/native/bar/src/pin.rs
 @@ -1,7 +1,7 @@
@@ -661,7 +661,7 @@ index 4816094..d7e6a1e 100644
 +    }
 +}
 diff --git a/monolith/native/bar/src/quick.rs b/monolith/native/bar/src/quick.rs
-index f35ee9f..8f63852 100644
+index f35ee9f8..8f63852d 100644
 --- a/monolith/native/bar/src/quick.rs
 +++ b/monolith/native/bar/src/quick.rs
 @@ -42,7 +42,7 @@ impl Spec {
@@ -688,10 +688,10 @@ index f35ee9f..8f63852 100644
  /// the curves joining it to the edge (Theme.islandEar): none when square or cut
 diff --git a/monolith/native/bar/src/quickfiles.rs b/monolith/native/bar/src/quickfiles.rs
 new file mode 100644
-index 0000000..8236800
+index 00000000..7e4cfc65
 --- /dev/null
 +++ b/monolith/native/bar/src/quickfiles.rs
-@@ -0,0 +1,1102 @@
+@@ -0,0 +1,1308 @@
 +//! Quick access's Files tool: drag files (or a folder) to the edge, the bar comes out and takes
 +//! them; pick what to do and the result is saved beside the original. The work itself is a job of
 +//! the Convert widget's queue (wconvert.rs): one at a time, its progress shown, never over a file.
@@ -716,7 +716,7 @@ index 0000000..8236800
 +pub static OUT: AtomicBool = AtomicBool::new(false);
 +
 +#[derive(Clone, Copy, Debug, PartialEq)]
-+pub enum Op { Compress, Fit(u32), Cut(u32, u32), Cutout, Text, Zip, Mute, Pdf, Organize, Undo }
++pub enum Op { Compress, Fit(u32), Cut(u32, u32), Cutout, Text, Zip, Mute, Pdf, Organize, Undo, /* a document to PDF */ Office, Unpack, /* a PDF's pages */ Pages, Split, /* who, where and when left out */ Clean, /* a picture with a song */ Song }
 +
 +impl Op {
 +    pub fn doing(self) -> &'static str {
@@ -724,10 +724,11 @@ index 0000000..8236800
 +            Op::Compress => "Compressing", Op::Fit(DISCORD) => "Preparing for Discord", Op::Fit(_) => "Preparing for email", Op::Cut(..) => "Trimming",
 +            Op::Cutout => "Removing background", Op::Text => "Reading text", Op::Zip => "Packing files", Op::Mute => "Removing sound", Op::Pdf => "Making a PDF",
 +            Op::Organize => "Organizing", Op::Undo => "Putting files back",
++            Op::Office => "Making a PDF", Op::Unpack => "Unpacking", Op::Pages => "Making pictures", Op::Split => "Splitting pages", Op::Clean => "Removing metadata", Op::Song => "Making a video",
 +        }
 +    }
 +    /// one job for everything held, not one a file
-+    fn together(self) -> bool { matches!(self, Op::Zip | Op::Pdf | Op::Organize | Op::Undo) }
++    fn together(self) -> bool { matches!(self, Op::Zip | Op::Pdf | Op::Organize | Op::Undo | Op::Song) }
 +}
 +/// what fits (MB): Discord's limit, and what mail servers take once it's encoded
 +const DISCORD: u32 = 20;
@@ -1015,9 +1016,17 @@ index 0000000..8236800
 +// ── what can be done ──
 +
 +#[derive(Clone, Copy, Debug, PartialEq)]
-+enum What { Dir, Pdf, Is(Kind) }
++enum What { Dir, Pdf, Doc, Archive, Is(Kind) }
 +fn ext(f: &Path) -> String { f.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default() }
-+fn kind(f: &Path) -> What { if f.is_dir() { What::Dir } else if ext(f) == "pdf" { What::Pdf } else { What::Is(wc::kind_of(&ext(f))) } }
++fn kind(f: &Path) -> What {
++    if f.is_dir() { return What::Dir; }
++    match ext(f).as_str() {
++        "pdf" => What::Pdf,
++        "doc" | "docx" | "docm" | "odt" | "rtf" | "xls" | "xlsx" | "xlsm" | "ods" | "ppt" | "pptx" | "pptm" | "ppsx" | "odp" => What::Doc,
++        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "zst" | "bz2" | "tgz" | "txz" | "tbz2" | "tzst" => What::Archive,
++        e => What::Is(wc::kind_of(e)),
++    }
++}
 +
 +fn actions(st: &State) -> Vec<(&'static str, &'static str, Hit)> {
 +    let one = st.files.len() == 1;
@@ -1037,16 +1046,25 @@ index 0000000..8236800
 +        add("picture_as_pdf", "To PDF", Hit::Do(Op::Pdf));
 +        if one { add("image_search", "Find it online", Hit::Lens); }
 +        if st.qr.is_some() { add("qr_code_scanner", "Open the QR code", Hit::Qr); }
++        if !st.files.iter().any(|f| matches!(ext(f).as_str(), "svg" | "eps")) { add("shield", "Remove metadata", Hit::Do(Op::Clean)); }
 +    } else if all(What::Is(Kind::Video)) || all(What::Is(Kind::Sound)) {
 +        add(compress.0, compress.1, compress.2);
 +        add("fit_screen", "Make it fit", Hit::Go(Page::Fit));
 +        add("swap_horiz", "Convert", Hit::Go(Page::Convert));
 +        if one && st.len > 1 { add("cut", "Trim", Hit::Go(Page::Cut)); }
-+        if all(What::Is(Kind::Video)) { add("music_note", "Get the sound", Hit::Format("mp3")); add("volume_off", "Remove sound", Hit::Do(Op::Mute)); }
++        if all(What::Is(Kind::Video)) { add("music_note", "Get the sound", Hit::Format("mp3")); add("volume_off", "Remove sound", Hit::Do(Op::Mute)); add("shield", "Remove metadata", Hit::Do(Op::Clean)); }
 +    } else if all(What::Pdf) {
 +        add(compress.0, compress.1, compress.2);
 +        add("text_fields", "Get the text", Hit::Do(Op::Text));
++        add("photo_library", "To pictures", Hit::Do(Op::Pages));
++        add("splitscreen", "Split pages", Hit::Do(Op::Split));
 +        if !one { add("picture_as_pdf", "Join into one", Hit::Do(Op::Pdf)); }
++    } else if all(What::Doc) {
++        add("picture_as_pdf", "To PDF", Hit::Do(Op::Office));
++    } else if all(What::Archive) {
++        add("folder_open", "Unpack", Hit::Do(Op::Unpack));
++    } else if song(&st.files).is_some() {
++        add("movie", "Make a video", Hit::Do(Op::Song));
 +    } else if one && all(What::Dir) {
 +        if !st.plan.is_empty() { add("folder_open", "Organize", Hit::Go(Page::Organize)); }
 +        if st.undo { add("undo", "Undo organizing", Hit::Do(Op::Undo)); }
@@ -1143,10 +1161,79 @@ index 0000000..8236800
 +        (Op::Zip, _) => make_as(id, f, if files.len() == 1 { &job.name } else { "Archive" }, "zip", |t| wc::run(id, Command::new("7z").args(["a", "-tzip", "-spd", "-bso0", "-bsp0", "-y"]).arg(t).arg("--").args(files), |_| {})),
 +        (Op::Pdf, What::Pdf) => make_as(id, f, "Joined", "pdf", |t| wc::run(id, Command::new("pdfunite").args(files).arg(t), |_| {})),
 +        (Op::Pdf, _) => make(id, f, "", "pdf", |t| wc::run(id, Command::new("magick").args(files.iter().map(|f| first(f))).args(["-auto-orient", "-background", "white", "-alpha", "remove"]).arg(wc::magick_path(t)), |_| {})),
++        // (LibreOffice with settings of its own: open already, it would hand the work to that window)
++        (Op::Office, _) => make_dir(id, f, &job.name, |t| {
++            let own = scrap(id, "office");
++            let done = wc::run(id, Command::new("soffice").arg(format!("-env:UserInstallation={}", crate::clips::uri(&own))).args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"]).arg(t).arg(f), |_| {});
++            let _ = std::fs::remove_dir_all(own);
++            done.map_err(|e| if e.contains("soffice") { "Needs LibreOffice".into() } else { e })
++        }),
++        (Op::Unpack, _) => {
++            let name = f.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
++            let tar = name.contains(".tar.") || [".tar", ".tgz", ".txz", ".tbz2", ".tzst"].iter().any(|x| name.ends_with(x));
++            let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
++            make_dir(id, f, stem.strip_suffix(".tar").unwrap_or(&stem), |t| {
++                let done = if tar { wc::run(id, Command::new("tar").args(["--force-local", "--no-same-owner", "-C"]).arg(t).arg("-xf").arg(f), |_| {}) } else {
++                    let mut to = OsString::from("-o"); to.push(t);
++                    // (no password given: it's said, not asked for)
++                    wc::run(id, Command::new("7z").args(["x", "-spd", "-bso0", "-bsp0", "-y", "-p"]).arg(to).arg("--").arg(f), |_| {})
++                };
++                // (folders it made read-only couldn't be moved or cleared away)
++                let _ = Command::new("chmod").args(["-R", "u+rwX", "--"]).arg(t).stderr(std::process::Stdio::null()).status();
++                done.map_err(|e| if e.to_lowercase().contains("password") { "It's locked with a password".into() } else { e })
++            })
++        }
++        (Op::Pages, _) => { let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); make_dir(id, f, &format!("{stem} (pages)"), |t| wc::run(id, Command::new("pdftoppm").args(["-png", "-r", "150"]).arg(f).arg(t.join(&stem)), |_| {})) }
++        // (pdfseparate reads any % in the name it's given: from inside the folder)
++        (Op::Split, _) => { let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); make_dir(id, f, &format!("{stem} (split)"), |t| {
++            wc::run(id, Command::new("pdfseparate").current_dir(t).arg(f).arg("page %03d.pdf"), |_| {})?;
++            if std::fs::read_dir(t).is_ok_and(|l| l.count() == 1) { Err("It has one page only".into()) } else { Ok(()) }
++        }) }
++        (Op::Clean, What::Is(Kind::Video)) => make(id, f, " (clean)", &e, |t| ff(id, f, t, op, &[], &args(&["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1"]), None, (0.0, 1.0))),
++        (Op::Clean, _) => {
++            let to = match e.as_str() { "png" | "webp" | "avif" | "heic" | "heif" | "jxl" | "tif" | "tiff" | "gif" | "bmp" => e.as_str(), _ => "jpg" };
++            make(id, f, " (clean)", to, |t| {
++                // (its colour profile says nothing of anyone, and without it the colours are off)
++                let icc = scrap(id, "icc");
++                let has = wc::run(id, Command::new("magick").arg(first(f)).arg({ let mut o = OsString::from("icc:"); o.push(&icc); o }), |_| {}).is_ok();
++                let mut c = Command::new("magick");
++                c.arg(if matches!(to, "gif" | "webp" | "tif" | "tiff") { wc::magick_path(f) } else { first(f) }).args(["-auto-orient", "-strip"]);
++                if has { c.arg("-profile").arg(&icc); }
++                if matches!(to, "webp" | "avif" | "heic" | "heif" | "jxl") { c.args(["-quality", "95"]); }
++                let done = wc::run(id, c.args(["-define", "png:exclude-chunks=date,tIME"]).arg(wc::magick_path(t)), |_| {});
++                let _ = std::fs::remove_file(icc);
++                done
++            })
++        }
++        (Op::Song, _) => {
++            let (pic, song) = song(files).ok_or("It takes one picture and one song")?;
++            let len = wc::length_of(id, song).ok_or("Can't tell how long it is")?;
++            make(id, song, "", "mp4", |t| {
++                let still = scrap(id, "png");
++                let done = wc::run(id, Command::new("magick").arg(first(pic)).args(["-auto-orient", "-background", "white", "-alpha", "remove", "-resize", "1920x1920>"]).arg(&still), |_| {}).and_then(|()| {
++                    let mut pre = args(&["-loop", "1", "-framerate", "10", "-i"]); pre.push(still.clone().into());
++                    ff(id, song, t, op, &pre, &args(&["-map", "0:v:0", "-map", "1:a:0", "-t", &len.to_string(), "-c:v", "libx264", "-tune", "stillimage", "-crf", "20", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]), Some(len), (0.0, 1.0))
++                });
++                let _ = std::fs::remove_file(still);
++                done
++            })
++        }
 +        (Op::Organize, _) => organize(f, &journal_file()).map(|()| f.clone()),
 +        (Op::Undo, _) => undo(f, &journal_file()).map(|()| f.clone()),
 +    }
 +}
++
++/// the picture and the song, when that's what the two files are
++fn song(l: &[PathBuf]) -> Option<(&Path, &Path)> {
++    let [a, b] = l else { return None };
++    match (kind(a), kind(b)) {
++        (What::Is(Kind::Picture), What::Is(Kind::Sound)) => Some((a, b)),
++        (What::Is(Kind::Sound), What::Is(Kind::Picture)) => Some((b, a)),
++        _ => None,
++    }
++}
++/// where job `id` keeps what it needs only while it works
++fn scrap(id: u64, ext: &str) -> PathBuf { std::env::temp_dir().join(format!("monolith-files-{}-{id}.{ext}", std::process::id())) }
 +
 +/// the first picture of a file (one that moves has several)
 +fn first(f: &Path) -> OsString { let mut s = wc::magick_path(f); s.push("[0]"); s }
@@ -1163,6 +1250,38 @@ index 0000000..8236800
 +    let done = f(&tmp).and_then(|()| if size(&tmp) > 0 { Ok(()) } else { Err("Nothing came out".into()) });
 +    if let Err(e) = done { let _ = std::fs::remove_file(&tmp); return Err(e); }
 +    wc::save(id, &tmp, &dir, name, ext)
++}
++
++/// what `f` puts in a hidden folder, given its place beside `src`: one thing under its own name, more as the folder `name`
++fn make_dir(id: u64, src: &Path, name: &str, f: impl FnOnce(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
++    let dir = wc::beside(src);
++    let tmp = wc::part_in(&dir, id, "d");
++    std::fs::create_dir(&tmp).map_err(|e| e.to_string())?;
++    let done = f(&tmp).and_then(|()| {
++        if wc::stopped(id) { return Err("Stopped".into()); }
++        let l: Vec<PathBuf> = std::fs::read_dir(&tmp).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
++        match l.as_slice() {
++            [] => Err("Nothing came out".into()),
++            [one] => give(one, &dir, &one.file_name().unwrap_or_default().to_string_lossy()),
++            _ => give(&tmp, &dir, name),
++        }
++    });
++    let _ = std::fs::remove_dir_all(&tmp);
++    done
++}
++/// a file or a folder moved to `dir` as `name`, else `name (2)`…: the name is taken first, empty, so nothing is ever replaced
++fn give(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
++    let folder = std::fs::symlink_metadata(from).is_ok_and(|m| m.is_dir());
++    let (stem, e) = match name.rsplit_once('.') { Some((a, b)) if !folder && !a.is_empty() => (a, format!(".{b}")), _ => (name, String::new()) };
++    for n in 1.. {
++        let to = dir.join(if n == 1 { name.to_string() } else { format!("{stem} ({n}){e}") });
++        match if folder { std::fs::create_dir(&to) } else { std::fs::File::create_new(&to).map(|_| ()) } {
++            Ok(()) => return std::fs::rename(from, &to).map(|()| to.clone()).map_err(|e| { let _ = if folder { std::fs::remove_dir(&to) } else { std::fs::remove_file(&to) }; e.to_string() }),
++            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
++            Err(e) => return Err(e.to_string()),
++        }
++    }
++    unreachable!()
 +}
 +
 +fn picture(id: u64, src: &Path, to: &Path, quality: u32, percent: u32) -> Result<(), String> {
@@ -1322,6 +1441,7 @@ index 0000000..8236800
 +        Js::Done(_) if op == Some(Op::Undo) => ("Files are back".into(), j.name.clone()),
 +        Js::Done(p) if op == Some(Op::Text) => ("Text copied and saved".into(), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
 +        Js::Done(p) => {
++            if p.is_dir() { return (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), crate::i18n::trf("{} files in a folder", &[&std::fs::read_dir(p).map_or(0, |l| l.count())])); }
 +            let away = if files.first().and_then(|f| f.parent()) == p.parent() { "" } else { " · in Downloads" };
 +            let (a, b) = (files.iter().filter(|f| f.is_file()).map(|f| size(f)).sum::<u64>(), size(p));
 +            (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), if a > 0 { format!("{} to {}{away}", bytes(a), bytes(b)) } else { bytes(b) + away })
@@ -1507,7 +1627,7 @@ index 0000000..8236800
 +}
 +
 +fn icon_of(f: &Path) -> &'static str {
-+    match kind(f) { What::Dir => "folder_open", What::Pdf => "picture_as_pdf", What::Is(Kind::Picture) => "image", What::Is(Kind::Video) => "movie", What::Is(Kind::Sound) => "music_note", _ => "description" }
++    match kind(f) { What::Dir => "folder_open", What::Pdf => "picture_as_pdf", What::Is(Kind::Picture) => "image", What::Is(Kind::Video) => "movie", What::Is(Kind::Sound) => "music_note", What::Archive => "folder_zip", _ => "draft" }
 +}
 +
 +fn mid(p: &mut Painter, pm: &mut PixmapMut, t: &str, cx: f32, cy: f32, px: f32, col: tiny_skia::Color, s: f32) { let tw = qt::text_w(p, t, px, 5, s); p.text_k(pm, t, (cx - tw / 2.0) * s, cy * s, px * s, col, 5); }
@@ -1741,6 +1861,92 @@ index 0000000..8236800
 +        let _ = std::fs::remove_dir_all(&d);
 +    }
 +
++    /// nothing hidden left behind, and the names that came out
++    fn left(d: &Path) -> Vec<String> { let mut l: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); l.sort(); assert!(l.iter().all(|n| !n.starts_with('.')), "{l:?}"); l }
++
++    #[test]
++    fn archives_open() {
++        if !have("7z") || !have("tar") { return; }
++        let d = scratch("arc");
++        let (i, o) = (d.join("in"), d.join("50% out"));
++        for x in [&i, &o] { std::fs::create_dir(x).unwrap(); }
++        std::fs::create_dir(i.join("deep")).unwrap();
++        for n in ["a.txt", "b.txt", "deep/c.txt"] { std::fs::write(i.join(n), n).unwrap(); }
++        let sh = |c: &str| assert!(Command::new("sh").arg("-c").arg(c).current_dir(&i).status().unwrap().success(), "{c}");
++        sh("7z a -bso0 '../50% out/two.zip' a.txt b.txt && 7z a -bso0 '../50% out/one.7z' a.txt && 7z a -bso0 -psecret '../50% out/locked.zip' a.txt && chmod 555 deep && tar -czf '../50% out/x:y.tar.gz' deep && tar -cf '../50% out/up.tar' -P ../in/a.txt b.txt; chmod 755 deep");
++        let un = |id, n: &str| job(id, &[o.join(n)], Op::Unpack);
++        assert_eq!(un(9640, "two.zip").unwrap(), o.join("two"));
++        assert_eq!(un(9641, "two.zip").unwrap(), o.join("two (2)"));
++        assert_eq!(std::fs::read_to_string(o.join("two/b.txt")).unwrap(), "b.txt");
++        // (one thing in it: no folder round it; its name taken: a number)
++        assert_eq!(un(9642, "one.7z").unwrap(), o.join("a.txt"));
++        assert_eq!(un(9643, "one.7z").unwrap(), o.join("a (2).txt"));
++        assert_eq!(un(9644, "x:y.tar.gz").unwrap(), o.join("deep"));
++        assert_eq!(un(9645, "locked.zip").unwrap_err(), "It's locked with a password");
++        // (a name that climbs out of the folder stays in it)
++        let _ = un(9646, "up.tar");
++        assert_eq!(std::fs::read_to_string(i.join("a.txt")).unwrap(), "a.txt");
++        std::fs::write(o.join("bad.zip"), "no").unwrap();
++        assert!(un(9647, "bad.zip").is_err());
++        left(&o);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++    #[test]
++    fn documents_and_pages() {
++        if !have("pdftoppm") || !have("magick") { return; }
++        let d = scratch("doc").join("50% %d");
++        std::fs::create_dir(&d).unwrap();
++        made(&["magick", "-size", "200x300", "xc:red", "xc:blue", "xc:green"], &d.with_file_name("three.pdf"));
++        made(&["magick", "-size", "200x300", "xc:red"], &d.with_file_name("one.pdf"));
++        for n in ["three.pdf", "one.pdf"] { std::fs::rename(d.with_file_name(n), d.join(n)).unwrap(); }
++        let f = d.join("three.pdf");
++        assert_eq!(job(9650, &[f.clone()], Op::Pages).unwrap(), d.join("three (pages)"));
++        assert_eq!(left(&d.join("three (pages)")), ["three-1.png", "three-2.png", "three-3.png"]);
++        assert_eq!(job(9651, &[f.clone()], Op::Split).unwrap(), d.join("three (split)"));
++        assert_eq!(left(&d.join("three (split)")), ["page 001.pdf", "page 002.pdf", "page 003.pdf"]);
++        assert_eq!(job(9652, &[d.join("one.pdf")], Op::Pages).unwrap(), d.join("one-1.png"));
++        assert_eq!(job(9653, &[d.join("one.pdf")], Op::Split).unwrap_err(), "It has one page only");
++        if have("soffice") {
++            std::fs::write(d.join("letter.rtf"), r"{\rtf1 Hello there}").unwrap();
++            let p = job(9654, &[d.join("letter.rtf")], Op::Office).unwrap();
++            assert_eq!(p, d.join("letter.pdf"));
++            assert!(String::from_utf8_lossy(&Command::new("pdftotext").arg(&p).arg("-").output().unwrap().stdout).contains("Hello there"));
++        }
++        left(&d);
++        let _ = std::fs::remove_dir_all(d.parent().unwrap());
++    }
++    #[test]
++    fn metadata_goes_and_songs_are_shown() {
++        if !have("ffmpeg") || !have("magick") { return; }
++        let d = scratch("meta");
++        for n in ["a.jpg", "a.png", "a.webp"] { made(&["magick", "-size", "301x201", "plasma:red-blue", "-set", "comment", "SECRET", "-set", "Author", "SECRET"], &d.join(n)); }
++        // (an EXIF block as a phone writes: turned a quarter, and who made it)
++        let mut j = std::fs::read(d.join("a.jpg")).unwrap();
++        let mut x = b"Exif\0\0II*\0\x08\0\0\0\x02\0".to_vec();
++        x.extend(b"\x0f\x01\x02\0\x07\0\0\0\x26\0\0\0"); x.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0"); x.extend(b"\0\0\0\0SECRET\0");
++        let n = (x.len() + 2) as u16;
++        j.splice(2..2, [0xff, 0xe1, (n >> 8) as u8, n as u8].into_iter().chain(x));
++        std::fs::write(d.join("a.jpg"), j).unwrap();
++        made(&[&FF[..], &["-i", "testsrc2=size=320x240:rate=10:duration=2", "-f", "lavfi", "-i", "sine=duration=2", "-metadata", "title=SECRET", "-metadata", "location=+50.45+030.52/", "-metadata:s:v", "title=SECRET", "-metadata", "creation_time=2020-02-02T02:02:02Z", "-pix_fmt", "yuv420p"]].concat(), &d.join("a.mp4"));
++        let has = |p: &Path, t: &[u8]| std::fs::read(p).unwrap().windows(t.len()).any(|w| w == t);
++        for (i, n) in ["a.jpg", "a.png", "a.webp", "a.mp4"].into_iter().enumerate() {
++            let f = d.join(n);
++            let out = job(9660 + i as u64, &[f.clone()], Op::Clean).unwrap();
++            assert_eq!(out, d.join(n.replace('.', " (clean).")));
++            if n != "a.webp" { assert!(has(&f, b"SECRET"), "{n}"); }
++            for t in [&b"SECRET"[..], b"+50.45", b"date:"] { assert!(!has(&out, t), "{n}"); }
++            if n == "a.jpg" { let px = crate::wall::whole(&out).unwrap(); assert_eq!((px.width(), px.height()), (201, 301)); }
++        }
++        let o = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format_tags:stream_tags"]).arg(d.join("a (clean).mp4")).output().unwrap();
++        assert!(!String::from_utf8_lossy(&o.stdout).contains("creation_time"));
++        made(&[&FF[..], &["-i", "sine=duration=3"]].concat(), &d.join("tune.mp3"));
++        let v = job(9670, &[d.join("a.jpg"), d.join("tune.mp3")], Op::Song).unwrap();
++        assert_eq!(v, d.join("tune.mp4"));
++        assert!((wc::length_of(9671, &v).unwrap() - 3.0).abs() < 0.2);
++        left(&d);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
 +    #[test]
 +    fn clips_fit_cut_and_mute() {
 +        if !have("ffmpeg") { return; }
@@ -1796,7 +2002,7 @@ index 0000000..8236800
 +}
 diff --git a/monolith/native/bar/src/quicksearch.py b/monolith/native/bar/src/quicksearch.py
 new file mode 100644
-index 0000000..b47453f
+index 00000000..b47453f4
 --- /dev/null
 +++ b/monolith/native/bar/src/quicksearch.py
 @@ -0,0 +1,269 @@
@@ -2071,7 +2277,7 @@ index 0000000..b47453f
 +    elif q.strip(): Gio.AppInfo.launch_default_for_uri(address(q, engine(), False), None)
 diff --git a/monolith/native/bar/src/quicksearch.rs b/monolith/native/bar/src/quicksearch.rs
 new file mode 100644
-index 0000000..df4de8b
+index 00000000..df4de8b7
 --- /dev/null
 +++ b/monolith/native/bar/src/quicksearch.rs
 @@ -0,0 +1,74 @@
@@ -2150,7 +2356,7 @@ index 0000000..df4de8b
 +    }
 +}
 diff --git a/monolith/native/bar/src/quicktools.rs b/monolith/native/bar/src/quicktools.rs
-index 3be72bd..2bfb305 100644
+index 3be72bdf..2bfb305c 100644
 --- a/monolith/native/bar/src/quicktools.rs
 +++ b/monolith/native/bar/src/quicktools.rs
 @@ -36,6 +36,8 @@ pub enum Hit {
@@ -2240,7 +2446,7 @@ index 3be72bd..2bfb305 100644
              _ => {}
          }
 diff --git a/monolith/native/bar/src/reader.rs b/monolith/native/bar/src/reader.rs
-index def2c5e..98173db 100644
+index def2c5e1..98173db1 100644
 --- a/monolith/native/bar/src/reader.rs
 +++ b/monolith/native/bar/src/reader.rs
 @@ -22,7 +22,7 @@ use tiny_skia::Pixmap;
@@ -2305,7 +2511,7 @@ index def2c5e..98173db 100644
      // held for the whole list, up to ten minutes a model: a scan with its models here waited
      // for the other languages to come (#958))
 diff --git a/monolith/native/bar/src/wconvert.rs b/monolith/native/bar/src/wconvert.rs
-index 0c96ac6..3cfea42 100644
+index 0c96ac65..3cfea42b 100644
 --- a/monolith/native/bar/src/wconvert.rs
 +++ b/monolith/native/bar/src/wconvert.rs
 @@ -73,7 +73,7 @@ pub enum State {
